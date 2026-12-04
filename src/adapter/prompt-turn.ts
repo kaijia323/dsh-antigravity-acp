@@ -12,6 +12,9 @@
  * 关键性质：**finish 之后队列不再追加任何 chunk**，因此 `nextChunk()` 返回
  * undefined 时消费者已经拿全了本轮的全部内容（含 usage 与最后的 finish）。
  */
+import { appendFileSync, chmodSync, mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { LlmFailure, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type {
@@ -47,10 +50,35 @@ export const AGY_TURN_ERROR = {
   NO_PENDING_TOOL_CALL: 'AGY_NO_PENDING_TOOL_CALL',
   /** 官方宣告 end_turn，但没有可见文本/工具调用；不能冒充成功。 */
   EMPTY_RESPONSE: 'AGY_EMPTY_RESPONSE',
+  /**
+   * 上游把 API 错误（HTTP 400「出口地区不受支持」）当成正常回答文本回吐。
+   * 这是可行动的上游/网络失败，不是模型回答，不能以 stop 收尾。
+   */
+  API_LOCATION_UNSUPPORTED: 'AGY_API_LOCATION_UNSUPPORTED',
 } as const
 
 /** 未分类的意外状态（link 关闭、agent 异常取消等）在此码下归一。 */
 export const AGY_TURN_UNEXPECTED = 'AGY_UNEXPECTED'
+
+/**
+ * agy 在出口 IP 被 Google 地理拒绝时会把 API 错误当成**正常回答文本**经
+ * `agent_message_chunk` 回吐（2026-12-04 实测 `agy` 1.5.23，prompt 本身以
+ * `end_turn` 正常应答）：
+ *
+ *     ⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.
+ *
+ * 只认**整段可见文本**（trim + 空白折叠后）就是该错误文案的情形：句中出现同一行
+ * 的普通回答（解释、引用、反引号包裹）不得判为失败。code 固定 400、句末句号可选，
+ * U+26A0 与 VS16（`⚠` / `⚠️`）可省略。
+ */
+const API_LOCATION_UNSUPPORTED_TEXT =
+  /^(?:\u26A0\uFE0F?\s*)?FAILED_PRECONDITION\s*\(code 400\)\s*:\s*User location is not supported for the API use\.?$/u
+
+/**
+ * 地区事件行里的固定短描述：只供外部守护判断出口是否地区不合格，
+ * 不含 prompt、模型输出、路径或任何凭据。
+ */
+const API_LOCATION_EVENT_MESSAGE = 'agy 把 HTTP 400 地理限制错误当作回答文本返回：当前出口地区不受支持'
 
 type FinishChunk = Extract<StreamChunk, { type: 'finish' }>
 
@@ -139,6 +167,12 @@ export class PromptTurn {
   #abortCleanup: (() => void) | undefined
   #terminated = false
   #hasOutput = false
+  /**
+   * 本回合所有 `agent_message_chunk` 的可见文本（reasoning 不计入）。用于识别
+   * 「上游把 API 错误当回答文本回吐」：这类文本会让 #hasOutput 为真，但整段
+   * 文本就是错误文案，不能以 stop 收尾。
+   */
+  readonly #visibleText: string[] = []
   readonly #permissionIds = new Set<string>()
   readonly #onBridgePermission: PromptTurnOptions['onBridgePermission']
   readonly #onArgumentIssues: PromptTurnOptions['onArgumentIssues']
@@ -346,6 +380,8 @@ export class PromptTurn {
    */
   resume(signal?: AbortSignal): void {
     this.#queue.length = 0
+    // 续轮只交付新输出段：上一轮的可见文本不参与本轮的整段错误识别。
+    this.#visibleText.length = 0
     this.#producerDone = false
     this.#roundEnded = false
     this.#failure = undefined
@@ -430,6 +466,19 @@ export class PromptTurn {
       this.#fail(reason, true)
       return
     }
+    // 上游把「出口地区不支持」的 HTTP 400 当回答文本回吐时不一定是 end_turn：
+    // 实测还会以 max_turn_requests 收尾（此时旧的 end_turn 分支会漏判成
+    // max-tokens 成功收尾）。只要本回合没有更早的 failure（refusal / cancelled /
+    // aborted / 未知 stopReason 已在上面 reason 分支优先处理），整段命中就判失败；
+    // 空回复语义保持不变，仍只在 end_turn 且无输出时触发。
+    if (this.#isApiLocationUnsupported()) {
+      this.#fail({
+        code: AGY_TURN_ERROR.API_LOCATION_UNSUPPORTED,
+        status: 400,
+        message: 'Antigravity ACP 上游把 API 错误当作回答文本返回：HTTP 400（FAILED_PRECONDITION，User location is not supported），当前出口 IP 地区不受 Google 支持；请更换 Google 支持地区的出口（代理/账号地区）后重试——这段文字不是模型回答',
+      }, true)
+      return
+    }
     if (response.stopReason === 'end_turn' && !this.#hasOutput) {
       // end_turn 已应答，只是没有可见产出：同样是干净失败。本回合若拒绝过
       // 未识别的工具授权请求（例如上游改了权限提示格式），这就是空回合的
@@ -449,6 +498,19 @@ export class PromptTurn {
     // 本轮 prompt 用量交给宿主会让上下文压力 = input + cacheRead + cacheWrite
     // 按内部调用次数膨胀到窗口的数倍（0.1.52 观测到 360%/411% 就是这个和）。
     this.finishRound(this.#observedUsage)
+  }
+
+  /**
+   * 整段可见文本是否就是「出口地区不支持」的 API 错误回吐。
+   *
+   * 只在**整段**匹配时判定（trim + 空白折叠后），因此回答里解释/引用这行文案
+   * 不会误判。命中时顺带追加一条外部守护可消费的事件行；写失败不影响判定。
+   */
+  #isApiLocationUnsupported(): boolean {
+    const text = this.#visibleText.join('').trim().replace(/\s+/gu, ' ')
+    if (!API_LOCATION_UNSUPPORTED_TEXT.test(text)) return false
+    recordApiLocationEvent()
+    return true
   }
 
   #mapStopReason(stopReason: StopReason): LlmFailure | undefined {
@@ -550,6 +612,7 @@ export class PromptTurn {
     }
     const text = renderContentText(content)
     if (text === undefined) return
+    if (blockType === 'text') this.#visibleText.push(text)
     if (blockType === 'text' && text.trim().length > 0) this.#hasOutput = true
     if (this.#open && (this.#open.blockType !== blockType || this.#open.messageId !== messageId)) {
       this.closeOpenBlock()
@@ -635,3 +698,40 @@ function renderContentText(content: unknown): string | undefined {
   return undefined
 }
 
+/**
+ * 地区事件文件的落点：默认是用户级 state 目录；`DSH_ANTIGRAVITY_LOCATION_EVENTS`
+ * 可整体覆盖（外部守护自选位置，含测试）。相对路径按 Host 进程的 cwd 解析。
+ */
+function locationEventsPath(): string {
+  const override = process.env.DSH_ANTIGRAVITY_LOCATION_EVENTS?.trim()
+  return override
+    ? resolve(override)
+    : join(homedir(), '.local', 'state', 'dsh-antigravity-acp', 'location-events.jsonl')
+}
+
+/**
+ * 追加一条「出口地区不合格」事件给外部守护消费（只读诊断旁路）。
+ *
+ * 只写固定字段：时间、错误码、HTTP 状态、固定短描述与本进程 pid——不含 prompt、
+ * 模型输出、会话 id、路径或凭据。目录 `0700`、文件 `0600`。任何写失败（目录
+ * 不可写、磁盘满、路径被占）都只丢弃这一行：事件不是回合结果的一部分，不能
+ * 让一次已经确定的失败再变成异常。
+ */
+function recordApiLocationEvent(): void {
+  try {
+    const file = locationEventsPath()
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    const line = `${JSON.stringify({
+      ts: new Date().toISOString(),
+      code: AGY_TURN_ERROR.API_LOCATION_UNSUPPORTED,
+      status: 400,
+      message: API_LOCATION_EVENT_MESSAGE,
+      pid: process.pid,
+    })}\n`
+    appendFileSync(file, line, { encoding: 'utf8', mode: 0o600 })
+    // mode 只对新建文件生效；已存在的文件也要收敛到 0600。
+    chmodSync(file, 0o600)
+  } catch {
+    // 诊断事件写失败不影响本回合的错误判定与 onTerminate。
+  }
+}

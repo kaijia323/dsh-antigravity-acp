@@ -80,6 +80,7 @@ ACP 官方 agent 在同一会话内会保留上下文（2026-10-23 真机验证�
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 与小写形式 | `proxyUrl` 未设置时的第一来源；没有环境变量时再检测系统代理。实际选择与注入见 [`proxy-env.ts`](https://github.com/KouzakiUmi/dsh-antigravity-acp/blob/main/src/runtime/proxy-env.ts)。 |
 | `NO_PROXY` 与小写形式 | Host 代理绕过来源；本机 loopback 始终加入。 |
 | `DSH_HOME` | 模型目录缓存所在宿主目录；**不是**默认官方程序与运行代码安装位置。 |
+| `DSH_ANTIGRAVITY_LOCATION_EVENTS` | 「出口地区不合格」事件文件路径覆盖（默认 `~/.local/state/dsh-antigravity-acp/location-events.jsonl`，见[出口地区事件](reference.md#出口地区事件location-eventsjsonl)）；外部守护据此切换出口，插件自身不读该文件。 |
 | `LOCALAPPDATA` / `USERPROFILE` / `XDG_CACHE_HOME` | 默认用户级安装位置的系统来源；不建议为本插件全局改写这些系统变量。 |
 
 ### 路径选择顺序

@@ -180,6 +180,15 @@ onefile 临时展开使用用户级根目录内独立的 `runtime/instance-*`，
 - 改动后按部署方式重载 Host / 重启 Desktop，确保新进程读到配置；不把页面刷新当作代理已更新。
 - 卸载关闭本插件持有的连接池，不影响其它插件的网络资源。
 
+## 出口地区事件（`location-events.jsonl`）
+
+上游把「出口地区不支持」的 HTTP 400 当成回答文本回吐时（错误码 `AGY_API_LOCATION_UNSUPPORTED`，见下节排障），插件除了把本回合转成可行动错误，还会向用户级 state 目录追加一行事件：
+
+- 默认路径 `~/.local/state/dsh-antigravity-acp/location-events.jsonl`；环境变量 `DSH_ANTIGRAVITY_LOCATION_EVENTS` 可整体覆盖（外部守护可自选落点）。该变量按字面路径使用，**不做 shell 波浪号（`~`）展开**；相对路径按 Host 进程 cwd 解析。
+- 新建目录 `0700`；文件 `0600`（已存在的文件也会收敛到 `0600`）。每行只有 `ts`（ISO8601）、`code`、`status`、固定短描述 `message` 与本进程 `pid`——**不含 prompt、模型输出、会话 id、路径或凭据**。
+- 只追加，不轮转、不自动清理；写失败（目录不可写、磁盘满、路径被占）只丢弃这一行，不改变回合结果与错误码。
+- 用途：外部进程（例如出口/代理选择守护）可据此把当前出口标记为「地区不合格」并切换节点。插件自身不读这个文件，也不据此自动重试。
+
 ## 设置页实现边界
 
 设置读取 / 修改使用宿主 `remote.settings.describe()` / `mutate()`，provider 状态使用 `remote.llm.listProviders()`。模型、账户连接与额度通过本包贡献的 `remote.agyQuota` 提供；不调用不存在的 `remote.llm.listModels`。
@@ -218,6 +227,7 @@ onefile 临时展开使用用户级根目录内独立的 `runtime/instance-*`，
 | `AGY_IMAGE_UNAVAILABLE` / `AGY_INVALID_IMAGE` | 附件服务 / image capability 不在场，或附件引用不一致 | 重新连接检查能力与附件；不要将文字描述误当已发送图片像素。 |
 | `AGY_BRIDGE_INVALID_ARGUMENTS` | 参数别名修正后仍缺必填键 | 按错误中签名补齐；模糊别名不由桥猜测。 |
 | `AGY_EMPTY_RESPONSE` | 上游结束时没有可见文本或工具调用（错误信息会带本回合未识别权限/原生请求次数） | 查看结束原因与 Host 日志；若同时有授权请求被拒，核对 ACP 权限格式是否与插件版本匹配；不把仅思考、进度或空白当成功。 |
+| `AGY_API_LOCATION_UNSUPPORTED` | 上游把「出口地区不支持」的 HTTP 400 当成回答文本经 `agent_message_chunk` 回吐，prompt 仍以 `end_turn` / `max_tokens` / `max_turn_requests` 非错误收尾正常应答：`⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.`。旧版本会把它当成功回答（或 max-tokens 收尾），标题生成甚至会写成会话标题。 | 换一个 Google 支持地区的出口（代理 / 账号地区）后重试；这段文字不是模型回答，默认不自动重试（本 provider 不声明可安全重放的错误码）。每次命中会追加 [地区事件](#出口地区事件location-eventsjsonl)，外部守护可据此把当前出口标记为地区不合格。 |
 | `AGY_ARCHIVE_TOO_LARGE` | 下载的 zip 条目数或解压后大小超过上限 | 官方包远低于上限；出现此码说明下载源异常，先核对 `AGY_ACP_URL` 未被改指他处，再重新下载，不要放宽上限。 |
 | 额度 / Credits 不完整 | CLI 未登录、旧版本缺字段、HTTP 产品授权不足或网络失败 | 分别查看额度与 Credits 状态，检查 `agyCliPath`；ACP 登录不等于 CLI 登录。 |
 | 药丸完全消失 | 未选择本 provider，或 Client / remote 未装载 | 先确认选中 `antigravity-acp`、Host 与 Client 同版本；开发时核对 `$mount` 与依赖，避免让贡献型 remote 等待自身。 |

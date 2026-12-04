@@ -4,6 +4,13 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 0.3.2-fork.10 · 2026-12-04（kaijia323 fork）
+
+- **修复：agy 在出口被 Google 地理拒绝时，把 API 错误当成正常回答文本回吐，整轮被当成成功 `stop`。** `agy` 1.5.23 在这种情况下经 `agent_message_chunk` 发出 `⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.`，prompt 本身以 `end_turn`（实测也会以 `max_turn_requests` 收尾）正常应答；旧实现只在「end_turn 且没有可见输出」时报 `AGY_EMPTY_RESPONSE`，于是这段文案被当回答交付，宿主 `llm-retry` 永远收不到 error，一次 400 废掉整轮。标题生成路径同源，会把该文案直接写成会话标题（真实发生过）。
+- `src/adapter/prompt-turn.ts` 新增 `AGY_API_LOCATION_UNSUPPORTED`：回合内只统计 `agent_message_chunk` 的可见文本（reasoning 不计入），在 refusal / cancelled / aborted 等错误 stop 之后、空回复判定之前，按 trim + 空白折叠后的**整段**文本匹配固定句式（code 固定 400、句末句号可选、`⚠` / `⚠️` 与 VS16 可省略/保留）。`end_turn` / `max_tokens` / `max_turn_requests` 这类非错误收尾都生效（`max_turn_requests` 不判会漏成 max-tokens 成功收尾），空回复语义仍只在 `end_turn` 且无输出时触发。命中即 `#fail({ code, status: 400 }, clean = true)`：**400 曾以「回答」形式冒充成功，现在转为可行动错误**；默认不自动重试（本 provider 不声明可安全重放的错误码，见 adapter 的重试说明），用户换到 Google 支持地区的出口后自行重试。回答里解释或引用这行文案（含反引号包裹）不会误判；已产出的文本仍照旧流给宿主，不动队列。
+- 新增旁路诊断事件：命中时向 `~/.local/state/dsh-antigravity-acp/location-events.jsonl` 追加一行（`DSH_ANTIGRAVITY_LOCATION_EVENTS` 可覆盖；目录 `0700`、文件 `0600`），字段只有 `ts` / `code` / `status` / 固定短描述 / `pid`，不含 prompt、模型输出与会话标识；写失败只丢这一行，不影响回合结果。外部守护可据此把当前出口标记为地区不合格。
+- 测试：新增 `tests/prompt-turn.test.ts`（23 例，fake `AgentLink` + 临时事件目录）：单块与多块拆分、首尾换行/CRLF/VS16/句末句号与内部空白归一、反引号包裹与前后解释等负向、code 500 或文案不同不命中、仅思考块仍是 `AGY_EMPTY_RESPONSE`、`max_turn_requests` / `max_tokens` 收尾时同样命中并写事件（正常文本仍是 max-tokens）、aborted 优先不被改写、标题生成一次性请求、续轮复位、事件行追加与脱敏字段、事件写失败仍返回同一 error finish。
+
 ## 0.3.2-fork.8 · 2026-11-24（kaijia323 fork）
 
 - **适配 Google 额度池调整：Gemini 4 Argon 并入 `Gemini Models`。** 2026-11-24 实测（隔离账号 acc_1795102134232_2190af30，Google AI Pro，`agy` 1.5.15）：HTTP `retrieveUserQuotaSummary` 与 CLI `agy -p /usage --output-format json` 均只返回两个额度组——`Gemini Models`（`weekly` / `5h`）与 `Claude and GPT models`（`weekly` / `5h`）；HTTP `fetchAvailableModels` 交叉验证 `gemini-4-argon-{low,medium,high}` 的 `quotaInfo`（remainingFraction / resetTime）与其它 Gemini 模型逐字段一致，没有独立 Argon bucket。2026-11-18 历史为三个组（见 claims #19）。
