@@ -8,8 +8,9 @@
  * `incompatible-version` 拒绝安装。
  *
  * 0.1.10 曾把三个 `dsh-*` peer 写成逐 alpha 枚举（止于 `0.2.1-alpha.3`），宿主升到
- * `0.2.1-alpha.4` 后就被判为不兼容。这里把「必须写成覆盖 0.2.x 整个 alphas 段的宽范围」
- * 固化成断言，避免同一个坑再踩一次。
+ * `0.2.1-alpha.4` 后就被判为不兼容。这里把「必须写成覆盖 0.2.x 与 0.3.x 整个 alpha 段
+ * 的宽范围」固化成断言，避免同一个坑再踩一次：0.3.0-alpha.1 升级时正是因为范围止于
+ * `<0.3.0-0`，插件被宿主判为 incompatible-version 并跳过加载。
  */
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
@@ -104,12 +105,16 @@ describe('宿主兼容性声明', () => {
     expect(names).toContain('@deepseek-ai/dsh-typert-protocol')
   })
 
-  it('每个受校验 peer 都覆盖 0.2.x 的整个 alpha 段（不得逐 alpha 枚举）', () => {
+  it('每个受校验 peer 都覆盖 0.2.x 与 0.3.x 的整个 alpha 段（不得逐 alpha 枚举）', () => {
     for (const [name, range] of peers) {
       for (const version of ['0.2.1-alpha.4', '0.2.1-alpha.9', '0.2.1-alpha.10', '0.2.1', '0.2.2']) {
         expect(satisfies(version, range), `${name} 应满足 ${version}`).toBe(true)
       }
-      for (const version of ['0.3.0-0', '0.3.0', '1.0.0']) {
+      // 0.3.x 段以 0.3.0-alpha.1（开发依赖与 CI 编译基准）为下限，覆盖整条 0.3 线。
+      for (const version of ['0.3.0-alpha.1', '0.3.0-0', '0.3.0', '0.3.9']) {
+        expect(satisfies(version, range), `${name} 应满足 ${version}`).toBe(true)
+      }
+      for (const version of ['0.4.0-0', '0.4.0', '1.0.0']) {
         expect(satisfies(version, range), `${name} 不应满足 ${version}`).toBe(false)
       }
     }
