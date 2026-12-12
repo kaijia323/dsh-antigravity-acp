@@ -8,8 +8,9 @@
  * `incompatible-version` 拒绝安装。
  *
  * 0.1.10 曾把三个 `dsh-*` peer 写成逐 alpha 枚举（止于 `0.2.1-alpha.3`），宿主升到
- * `0.2.1-alpha.4` 后就被判为不兼容。这里把「必须写成覆盖 0.2.x 整个 alphas 段的宽范围」
- * 固化成断言，避免同一个坑再踩一次。
+ * `0.2.1-alpha.4` 后就被判为不兼容。0.3.2-fork.9 的区间止于 `<0.3.0-0`，宿主升到
+ * `0.3.0-alpha.1` 后同样被 skip。这里把「peer 覆盖 0.2.x / 0.3.x、`engines.dsh` 覆盖
+ * 同一段且止于 `<0.4.0-0`」固化成断言，避免同一个坑再踩一次。
  */
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
@@ -104,14 +105,28 @@ describe('宿主兼容性声明', () => {
     expect(names).toContain('@deepseek-ai/dsh-typert-protocol')
   })
 
-  it('每个受校验 peer 都覆盖 0.2.x 的整个 alpha 段（不得逐 alpha 枚举）', () => {
+  it('每个受校验 peer 都覆盖 0.2.x 与 0.3.x（不得逐 alpha 枚举，也不得止步于 0.2.x）', () => {
     for (const [name, range] of peers) {
       for (const version of ['0.2.1-alpha.4', '0.2.1-alpha.9', '0.2.1-alpha.10', '0.2.1', '0.2.2']) {
         expect(satisfies(version, range), `${name} 应满足 ${version}`).toBe(true)
       }
-      for (const version of ['0.3.0-0', '0.3.0', '1.0.0']) {
+      for (const version of ['0.3.0-0', '0.3.0-alpha.1', '0.3.0', '0.3.2', '0.3.5-rc.1']) {
+        expect(satisfies(version, range), `${name} 应满足 ${version}`).toBe(true)
+      }
+      for (const version of ['0.4.0-0', '0.4.0-alpha.1', '0.4.0', '1.0.0']) {
         expect(satisfies(version, range), `${name} 不应满足 ${version}`).toBe(false)
       }
+    }
+  })
+
+  it('engines.dsh 覆盖 0.2.x / 0.3.x 且止于 <0.4.0-0（存在时它单独决定版本门禁）', () => {
+    const range = (manifest as { engines?: Record<string, string> }).engines?.dsh
+    expect(range, '缺少 engines.dsh').toBeTruthy()
+    for (const version of ['0.2.2-alpha.3', '0.2.3-alpha.4', '0.2.3', '0.3.0-alpha.1', '0.3.0', '0.3.9']) {
+      expect(satisfies(version, range!), `engines.dsh 应满足 ${version}`).toBe(true)
+    }
+    for (const version of ['0.4.0-0', '0.4.0-alpha.1', '0.4.0', '1.0.0']) {
+      expect(satisfies(version, range!), `engines.dsh 不应满足 ${version}`).toBe(false)
     }
   })
 
@@ -130,6 +145,9 @@ describe('宿主兼容性声明', () => {
     // 收窄到 0.2.0 线的区间写法。
     const narrowed = '>=0.2.0-rc.1 <0.2.1-0'
     expect(satisfies('0.2.1-alpha.4', narrowed)).toBe(false) // 会被「覆盖 0.2.x alpha 段」击中
+    // fork.9 实际使用的区间把 0.3.0-alpha.1 排除在外，正是本轮要修的回归。
+    const forked = '>=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-0 <0.3.0-0'
+    expect(satisfies('0.3.0-alpha.1', forked)).toBe(false) // 会被「覆盖 0.3.x」击中
   })
 
   it('客户端注入清单覆盖本包实际用到的客户端包', () => {

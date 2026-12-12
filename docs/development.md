@@ -38,7 +38,7 @@ npm 包名为 `dsh-bundle-antigravity-acp`，provider ID 为 `antigravity-acp`�
 | undici | `8.11.2` | 本包直接依赖，HTTP / SOCKS 代理；SOCKS5 可能输出实验性 API 警告 |
 | React / test renderer | `18.3.1` | Client 使用宿主 React；renderer 是测试开发依赖，不是生产私带的 UI 运行时 |
 
-三个 `dsh-*` peer 当前均声明 `>=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-0 <0.3.0-0`，Cordis peer 为 `~4.0.4 || 4.0.5-alpha.1 || 4.0.5-alpha.2`。宽范围只表达安装条件，不能推导全部版本通过运行验证。CLI、Desktop 壳与实际 Core 的版本应分别核对。
+三个 `dsh-*` peer 当前均声明 `>=0.2.0-rc.1 <0.4.0-0`，Cordis peer 为 `>=4.0.4 <5`，另有 `engines.dsh` 为 `>=0.2.2-alpha.3 <0.4.0-0`（存在时由它单独决定 DSH 版本门禁）。宽范围只表达安装条件，不能推导全部版本通过运行验证。CLI、Desktop 壳与实际 Core 的版本应分别核对。
 
 ## 构建与本地打包
 

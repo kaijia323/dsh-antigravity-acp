@@ -4,6 +4,13 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 0.3.2-fork.10 · 2026-12-12（kaijia323 fork）
+
+- **兼容 DSH 0.3.x：放宽三条 `dsh-*` peer 范围并新增 `engines.dsh`。** `@deepseek-ai/dsh-llm` / `dsh-subprocess` / `dsh-typert-protocol` 由 `>=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-0 <0.3.0-0` 改为 `>=0.2.0-rc.1 <0.4.0-0`；同时新增 `engines.dsh: ">=0.2.2-alpha.3 <0.4.0-0"`。DSH 的 `evaluatePluginCompatibility` 在存在 `engines.dsh` 时**只读它、忽略 peer**（按 `includePrerelease: true` 匹配），因此 `0.3.0-alpha.1` 不再被判 incompatible 而 `skipping profile bundle`；peer 的宽范围保留给安装期解析。`engines.node >=22.19` 与 Cordis peer `>=4.0.4 <5` 不变。
+- **业务代码零改动**：插件使用的 `LlmAdapter`、`ctx.subprocess`、`TypertRemoteService` 与 client `inject` 目标在 0.3.0-alpha.1 中均无变化（源码级审计）。
+- 测试：`tests/manifest-compat.test.ts` 的兼容性断言从「覆盖 0.2.x、排除 0.3.x」改为「覆盖 0.2.x + 0.3.x、排除 0.4.x」，并新增 `engines.dsh` 覆盖断言；识别力自检加入 fork.9 的旧范围（对 `0.3.0-alpha.1` 判 false）。
+- 验证：`npm run check` 全绿（typecheck + 440 passed / 18 skipped 真机套件 + build）；`npm pack` 产出 `dsh-bundle-antigravity-acp-0.3.2-fork.10.tgz`；在 `/tmp/dsh-alpha5-staging` 的 DSH 0.3.0-alpha.1 排练 profile 装入该 tgz 后，`dsh --profile web --dump-config` 不再出现 `skipping profile bundle`，且含 `llm-antigravity-acp`。
+
 ## 0.3.2-fork.9 · 2026-11-25（kaijia323 fork）
 
 - **修复：MCP 桥的 tool callId 由每桥自增 `dsh-tools-<n>` 改为 `dsh-tools-<randomUUID>`。** DSH PTC 把子调用 id 拼成 `${callId}:ptc:<n>`；桥重建（宿主重启 / 热重载 / `session/resume` / 跨 worker 调度）后自增计数会归零，同一会话日志里出现重复 `subCallId`，下次加载被 `SessionFormatError` 拒载。随机 UUID 保证全会话级唯一，且不含 `:`（不干扰 PTC 分隔符），`src/bridge/mcp-bridge.ts` 同时移除 `#callSeq`。
