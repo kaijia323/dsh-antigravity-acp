@@ -12,11 +12,12 @@
 | `binaryPath` | 未设置 | 本地官方 ACP server 入口，优先级最高；指定但不存在会报错，不静默换来源。 |
 | `extraArgs` | `[]` | 额外启动参数；不要传入会改变协议、工具隔离或认证边界的参数并假定仍兼容。 |
 | `acpVersion` | `"1.4.0"` | 自动下载与缓存目标版本；不是 ACP wire protocol 版本。更换版本需重新验证厂商扩展与发行布局。 |
-| `requestTimeoutMs` | `30000` | 普通 ACP 请求超时（毫秒），覆盖 stdin 写入与响应等待。 |
+| `requestTimeoutMs` | `30000` | 普通 ACP 请求超时（毫秒），覆盖 stdin 写入与响应等待；`0` 表示不设单请求超时（由调用方取消控制）。 |
 | `sessionTimeoutMs` | `120000` | `session/new` 与 `session/resume` 的请求上限（毫秒），与通用请求超时分开；官方 agent 冷启动 / 多 worker 并发时 30 秒不够（真机 2026-11-19 子代理 `session/new` 超时）。 |
 | `handshakeTimeoutMs` | `120000` | ACP `initialize` 握手上限（毫秒）。官方 PyInstaller 进程冷启动实测约 52 秒、热启动约 10 秒，旧默认 15 秒会使冷启动登录超时。 |
 | `authTimeoutMs` | `300000` | 交互式 `authenticate` 等待上限（毫秒），独立于普通请求超时。 |
-| `promptTimeoutMs` | `1800000` | 单个 `session/prompt` 上限（毫秒）；工具 park 不表示上游 prompt 已结束。 |
+| `promptTimeoutMs` | `0` | 单个 `session/prompt` 的总处理时长上限（毫秒，不含等待 DSH 执行工具结果的时间）；`0` 表示不设总上限（默认）。默认不再用 30 分钟墙钟掐断持续有活动的长回合。 |
+| `promptIdleTimeoutMs` | `0` | 单个 `session/prompt` 连续无任何 ACP 活动（`session/update`、权限请求、工具调用）的等待上限（毫秒）；收到活动即重置，等待 DSH 执行工具结果期间暂停计时；`0` 表示关闭（默认，不自动判定超时）。需要卡死保护时可显式设为 `300000`（5 分钟）之类的值。 |
 | `bridgeParkSettleMs` | `50` | 并发 MCP 工具调用聚合窗口（毫秒）；不是工具执行超时。 |
 | `modelOverrides` | `{}` | 按模型 ID 的目录设置，键是 DSH 选择器里的模型 ID：`enabled`（默认 `true`）决定是否出现在选择器，`name` 覆盖显示名，`target` 把该 ID 映射到官方模型 ID。思考强度不在这里（见下）。只作用于目录中已存在的条目，不新增自造模型。 |
 | `proxyUrl` | 未设置 | 显式出网代理；留空先继承 Host 代理环境，再自动检测系统代理（Windows 注册表 / macOS scutil / Linux GNOME），都没有才直连。支持 HTTP/HTTPS CONNECT、SOCKS5、SOCKS5H。 |
@@ -42,28 +43,35 @@ ACP 官方 agent 在同一会话内会保留上下文（2026-10-23 真机验证�
 - 同一 DSH 对话的**普通聊天回合**校验输入前缀与上轮实际交付输出后，只发送新增消息；system、工具策略与历史不再每轮重放。收到 `finish` 即结束消费也会提交游标。
 - 注入内容按 producer 与内容去重：仅省略相同的快照/目录/指令或已见召回材料；首次出现、变化或恢复旧版本的状态仍发送。真实用户消息、notice、relay 与未知类别不去重。
 - **模型或思考强度变化不再重建会话**：既有 ACP 会话直接 `session/set_config_option` 应用新值。system 与工具目录在会话创建时固定，变化时沿用原会话（恢复映射优先于指纹完全一致）。
+- **取消 / 看门狗超时后保留会话**：用户取消或静默/总时长看门狗触发后，插件发 `session/cancel` 并在 `cancelGraceMs` 内等 agent 应答；确认停止后保留进程、桥授权与 ACP 会话，映射以 `cancelled: true` 落盘。下一轮（包括换 worker / 重启）优先 `session/resume` 接回，跳过中断时的 `outputHash` 校验，只发送新增用户输入；DSH 补记的旧工具结果不会重复投递。宽限内未确认才回收进程并删除中断映射，下一轮才走有界重放兜底。
 - 输入无法接上时：先尝试 `session/resume`；失败则按 `replayFallback`（默认开启）用**最近若干消息**（`replayMaxChars`，默认 120000 字符）新建 ACP 会话继续，日志写明「按有界历史重放新建会话」。关闭 `replayFallback` 才退回旧行为（报 `AGY_SESSION_UNRECOVERABLE`、不重放）。
 - **换 worker / 空闲回收不丢会话**：连接池把同一对话换到另一 worker 时，旧 worker 关闭本地副本、映射交给新 owner 走 `session/resume`（`session/close` 后可恢复已验证）。
 - 宿主注入块不算「历史不是前缀的追加」：`time-context`（`refreshIntervalMs` 默认 600s）、`runtime-context`、技能目录与工作区指令可以在任意两条真实消息之间出现，续轮与前缀校验都会剔除它们；落在工具结果之后的注入块也不会让续轮判定落空。
 - 工具续轮期间还会出现两类真实 user 消息：宿主通知（`tool-jobs`、`subagent-settled` 等）与用户在忙时的插话（`busyEnter: steer`）。它们同样按「user 角色 + id 未曾发出」识别，不参与前缀比较；其中一次性通知与插话会附到最后一条工具结果投递给 agent，快照/目录/指令/召回类大块上下文跳过（后续回合仍可重新出现）。真正插在历史中间的 user 消息仍视为篡改并报错。
 - 标题、压缩等一次性请求不参与复用，各自独立建会话，结束后尽力关闭。内存会话最多保留 64 条，磁盘映射最多 512 条（只存 ID 与指纹）。
 - 同一对话优先粘在同一个 worker 上；换 worker 时靠磁盘映射 `session/resume` 接回。新对话优先用未被占用的 worker，没有空闲 worker 就新建一个。
-- `resumeSessions` 验证输入前缀和上轮输出（不再因路由指纹变化拒绝）；恢复后应用当前模型与档位。恢复失败先有界重放兜底（`replayFallback`），关闭兜底才把失败抛给宿主；映射保留供后续重试。
+- `resumeSessions` 验证输入前缀和上轮输出（不再因路由指纹变化拒绝）；`cancelled` 条目跳过中断轮的输出校验，恢复后应用当前模型与档位。恢复失败先有界重放兜底（`replayFallback`），关闭兜底才把失败抛给宿主；映射保留供后续重试。
 - 上下文容量优先用实测 `usage_update` 值；从未观测过的模型用 `defaultContextWindow`（默认 1048576，Claude 封顶 200000，0=不填）兜底——否则 DSH 切换模型时会因「无可用容量」报 `MODEL_SWITCH_COMPACTION_FAILED`。
 - 所有 worker 共用一个映射存储，串行提交且只修改本轮所属键。接管只换 owner、保留条目；旧 worker 不能覆盖或删除新 owner 的游标。映射格式 v2。
 - 跨 Host 使用 `sessions.lock` 排他租约。另一 Host 已占用缓存时，本实例不读写恢复映射，只保留内存复用并记录警告；普通聊天不受影响。正常卸载 flush 后释放租约。若 Host 崩溃留下锁，不按时间猜测过期；确认使用此缓存的所有 Host 均已退出后，才可人工移除残留锁。
 
 ### 取消与进程保留
 
-`session/cancel` 是通知，不代表官方 agent 的执行已经停止；插件因此先等 `cancelGraceMs` 让 agent 应答 `cancelled`（真机实测：确认前发新 prompt 会被明确拒绝）。取消**不销毁会话**：确认后保留进程与会话，下一轮按增量继续；超时未确认才回收，映射仍然保留、可 `session/resume` 接回（接不上就报错，不重放）。
+`session/cancel` 是通知，不代表官方 agent 的执行已经停止；插件因此先等 `cancelGraceMs` 让 agent 应答 `cancelled`（真机实测：确认前发新 prompt 会被明确拒绝）。取消与看门狗超时**不销毁会话**：确认后保留进程、桥授权与会话，映射写 `cancelled: true`；下一轮按增量继续，换 worker / 重启后可 `session/resume` 接回。宽限内未确认才回收进程并删除中断映射，下一轮才进入有界重放兜底。
 
 
 - 先给 `cancelGraceMs`（默认 30 秒，热启动约 10 秒）让 agent 回应 `cancelled`；确认了就保留进程与会话（下一轮免冷启动，且按增量续上）。
-- 宽限内没有确认、本地超时或通信失败 → 照旧回收；本地 promise 结束不等于 agent 已停止。`cancelGraceMs=0` 表示立即回收。
+- 宽限内没有确认、本地超时或通信失败 → 回收进程并删除中断映射；本地 promise 结束不等于 agent 已停止。`cancelGraceMs=0` 表示立即回收。
 - 新轮不能撤销旧回合的取消宽限；需等待确认或完成回收后才使用连接。
-- 保留期间 `idleRecycleMs`（默认 15 分钟）内没有新消息 → 回收，下次进入用 `session/resume` 接回。
+- 保留期间 `idleRecycleMs`（默认 15 分钟）内没有新消息 → 回收；磁盘映射带 `cancelled: true`，下次进入用 `session/resume` 接回并只发新增输入。
 
-实测（2026-10-23，官方 1.4.0）：同一会话空闲 60s、120s 后仍能复述上一轮暗号，响应耗时稳定（约 3s）；`usage_update.used` 持续累计（3463 → 3628 → 3745）。官方会话空闲 TTL 未知；ACP 会话上下文、Gemini 显式缓存与模型前缀缓存不是同一个保证。默认 5 分钟仅是本插件在启动延迟与常驻资源之间选取的回收策略，可自行调整或设 0 禁用。
+实测（2026-10-23，官方 1.4.0）：同一会话空闲 60s、120s 后仍能复述上一轮暗号，响应耗时稳定（约 3s）；`usage_update.used` 持续累计（3463 → 3628 → 3745）。官方会话空闲 TTL 未知；ACP 会话上下文、Gemini 显式缓存与模型前缀缓存不是同一个保证。默认 15 分钟仅是本插件在启动延迟与常驻资源之间选取的回收策略（`idleRecycleMs`），可自行调整或设 0 禁用。
+
+### 回合时长与看门狗
+
+- `promptIdleTimeoutMs`（默认 0 = 关闭）：**默认不自动判定任何静默超时**。显式设为正数（如 `300000`）后，单轮 `session/prompt` 连续没有收到任何 ACP 活动（`session/update`、权限请求、工具调用）才判定上游卡住，发 `session/cancel` 并以 `AGY_PROMPT_IDLE_TIMEOUT` 结束本轮；收到活动即重新计时，`finish(tool-calls)` 后等待 DSH 执行工具结果期间暂停计时。
+- `promptTimeoutMs`（默认 0 = 不设总上限）：本轮总处理时长上限；等待工具结果期间同样暂停计时，到点以 `AGY_PROMPT_TIMEOUT` 结束。标题生成与压缩仍各有 90 秒 / 10 分钟的独立墙钟上限。
+- 静默/总时长看门狗与用户取消走同一条「发 `session/cancel` → 等 `cancelGraceMs` 确认 → 确认则保留会话、未确认才回收」链路。默认两者都为 0 时，只有用户手动停止或连接异常才会结束长回合；旧配置里显式写了 `promptTimeoutMs` 的仍是硬上限。`0` 现在表示关闭，不再是立即超时。
 
 ## 环境变量
 
@@ -80,6 +88,7 @@ ACP 官方 agent 在同一会话内会保留上下文（2026-10-23 真机验证�
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 与小写形式 | `proxyUrl` 未设置时的第一来源；没有环境变量时再检测系统代理。实际选择与注入见 [`proxy-env.ts`](https://github.com/KouzakiUmi/dsh-antigravity-acp/blob/main/src/runtime/proxy-env.ts)。 |
 | `NO_PROXY` 与小写形式 | Host 代理绕过来源；本机 loopback 始终加入。 |
 | `DSH_HOME` | 模型目录缓存所在宿主目录；**不是**默认官方程序与运行代码安装位置。 |
+| `DSH_ANTIGRAVITY_LOCATION_EVENTS` | 「出口地区不合格」事件文件路径覆盖（默认 `~/.local/state/dsh-antigravity-acp/location-events.jsonl`，见[出口地区事件](reference.md#出口地区事件location-eventsjsonl)）；外部守护据此切换出口，插件自身不读该文件。 |
 | `LOCALAPPDATA` / `USERPROFILE` / `XDG_CACHE_HOME` | 默认用户级安装位置的系统来源；不建议为本插件全局改写这些系统变量。 |
 
 ### 路径选择顺序

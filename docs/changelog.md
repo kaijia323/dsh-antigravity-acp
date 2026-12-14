@@ -4,12 +4,25 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
-## 0.3.2-fork.10 · 2026-12-12（kaijia323 fork）
+## 0.3.2-fork.13 · 2026-12-14（kaijia323 fork）
 
-- **兼容 DSH 0.3.x：放宽三条 `dsh-*` peer 范围并新增 `engines.dsh`。** `@deepseek-ai/dsh-llm` / `dsh-subprocess` / `dsh-typert-protocol` 由 `>=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-0 <0.3.0-0` 改为 `>=0.2.0-rc.1 <0.4.0-0`；同时新增 `engines.dsh: ">=0.2.2-alpha.3 <0.4.0-0"`。DSH 的 `evaluatePluginCompatibility` 在存在 `engines.dsh` 时**只读它、忽略 peer**（按 `includePrerelease: true` 匹配），因此 `0.3.0-alpha.1` 不再被判 incompatible 而 `skipping profile bundle`；peer 的宽范围保留给安装期解析。`engines.node >=22.19` 与 Cordis peer `>=4.0.4 <5` 不变。
-- **业务代码零改动**：插件使用的 `LlmAdapter`、`ctx.subprocess`、`TypertRemoteService` 与 client `inject` 目标在 0.3.0-alpha.1 中均无变化（源码级审计）。
-- 测试：`tests/manifest-compat.test.ts` 的兼容性断言从「覆盖 0.2.x、排除 0.3.x」改为「覆盖 0.2.x + 0.3.x、排除 0.4.x」，并新增 `engines.dsh` 覆盖断言；识别力自检加入 fork.9 的旧范围（对 `0.3.0-alpha.1` 判 false）。
-- 验证：`npm run check` 全绿（typecheck + 440 passed / 18 skipped 真机套件 + build）；`npm pack` 产出 `dsh-bundle-antigravity-acp-0.3.2-fork.10.tgz`；在 `/tmp/dsh-alpha5-staging` 的 DSH 0.3.0-alpha.1 排练 profile 装入该 tgz 后，`dsh --profile web --dump-config` 不再出现 `skipping profile bundle`，且含 `llm-antigravity-acp`。
+- **按反馈默认关闭静默超时，默认真正不设任何自动时长限制**：`promptIdleTimeoutMs` 默认由 `300000` 改为 `0`，与 `promptTimeoutMs: 0` 一起使默认行为变为「只有用户手动停止或连接异常才结束长回合」。需要上游卡死保护时显式配置 `promptIdleTimeoutMs`（例如 `300000`）即可；该看门狗仍按 ACP 活动重置计时、等待 DSH 工具结果期间暂停计时，并按取消确认链路保留会话。`settings-schema` 与 `configuration.md` / `reference.md` / `claims.md` / `README` 已同步默认值。其余 fork.12 的取消/超时中断恢复与测试不变。
+
+## 0.3.2-fork.12 · 2026-12-14（kaijia323 fork）
+
+- **修复：30 分钟墙钟把仍在推进的长回合整轮掐断。** 根因是 `promptTimeoutMs` 默认 `1800000` 并被直接传给 `session/prompt` 的请求超时：一轮对话里的所有工具调用/续轮共用一个 ACP prompt，所以 30 分钟是整轮墙钟而不是单步超时。真机证据：2026-12-14 DSH 会话 `session-60faf28d` 第 4 轮 10:20:17→10:50:17 正好 30:00 报 `AGY_REQUEST_TIMEOUT`（256 步 / 255 次工具调用），下一轮只能走有界历史重放并出现 `AGY_EMPTY_RESPONSE`；宿主本身没有该时长限制（已核查已安装 DSH 0.3.0-rc.2 的 agent-loop / llm 重试路径）。
+- **默认取消整轮总时长上限，改为活动/静默超时**：新增 `promptIdleTimeoutMs`（默认 `300000`，5 分钟）——任何 `session/update`、权限请求或工具调用都会重置计时，连续无 ACP 活动才判卡住；`finish(tool-calls)` 后等待 DSH 执行工具结果期间静默计时暂停（工具可能跑很久）。`promptTimeoutMs` 默认改为 `0`（不设总上限），作为可选的总处理时长上限；等待工具结果期间也暂停并保留剩余预算。标题 / 压缩仍保留 90 秒 / 10 分钟的独立墙钟上限。`0` 现在是「关闭」，不再是立即超时；`AgentLinkRequestOptions.timeoutMs <= 0` 同样关闭传输层 deadline，`session/prompt` 改由 `PromptTurn` 自己的看门狗负责。
+- **新错误码与取消语义**：看门狗触发时发 `session/cancel`，以 `AGY_PROMPT_IDLE_TIMEOUT` / `AGY_PROMPT_TIMEOUT` 结束本轮；与用户取消一样等待 `cancelGraceMs` 内的 `cancelled` 应答，不再只在本地立即拒绝 prompt 请求。
+- **修复：取消 / 超时后「保留会话」实际不可用，续聊被迫整段重放。** 旧实现中断时仍 `bridge.invalidateRound`（清空 owner/token/tools），下一轮 `usesTools` 守卫直接丢弃带工具会话；在途 prompt 又把磁盘映射删掉，所以下一轮只能有界重放。现在中断确认停止后保留进程、桥授权与会话，映射以 `cancelled: true` 落盘；下一轮（含换 worker / 重启）用 `session/resume` 接回，跳过中断轮 `outputHash` 校验，只发送新增用户输入；DSH 在中断时补记的旧工具结果不再重复投递。宽限内未确认才回收进程并删除中断映射，随后才进入有界重放兜底。`tests/interruption-reuse.test.ts` 用假 AgentLink + 真实 adapter/桥/映射覆盖「用户取消后内存复用」与「静默超时后跨 adapter resume」两条路径。
+- **测试与文档**：新增 `prompt-turn.test.ts` 看门狗用例（活动重置、工具等待暂停静默与总时长、剩余预算续计、`0` 关闭、超时发 cancel）、`agent-link.test.ts` 的 `timeoutMs: 0` 用例、`session-map.test.ts` 的 `cancelled` 字段往返、假 AgentLink 的 `interruption-reuse.test.ts`；真机复跑 `tests/real-interrupt-reuse.test.ts` 通过（工具等待 22s > idle 20s 未被误杀；取消确认后下一轮复用会话并再次调用 `echo_probe`），`tests/real-tool-permission.test.ts` 同轮通过；同步 `settings.ts`、`configuration.md`、`reference.md`、`claims.md`（#31 `session/update` 活动、#32 取消后保留桥连接升级为真机实测）与 `development.md`。
+
+## 0.3.2-fork.10 · 2026-12-04 / 2026-12-12（kaijia323 fork）
+
+- **修复：agy 在出口被 Google 地理拒绝时，把 API 错误当成正常回答文本回吐，整轮被当成成功 `stop`。** `agy` 1.5.23 在这种情况下经 `agent_message_chunk` 发出 `⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.`，prompt 本身以 `end_turn`（实测也会以 `max_turn_requests` 收尾）正常应答；旧实现只在「end_turn 且没有可见输出」时报 `AGY_EMPTY_RESPONSE`，于是这段文案被当回答交付，宿主 `llm-retry` 永远收不到 error，一次 400 废掉整轮。标题生成路径同源，会把该文案直接写成会话标题（真实发生过）。
+- `src/adapter/prompt-turn.ts` 新增 `AGY_API_LOCATION_UNSUPPORTED`：回合内只统计 `agent_message_chunk` 的可见文本（reasoning 不计入），在 refusal / cancelled / aborted 等错误 stop 之后、空回复判定之前，按 trim + 空白折叠后的**整段**文本匹配固定句式（code 固定 400、句末句号可选、`⚠` / `⚠️` 与 VS16 可省略/保留）。`end_turn` / `max_tokens` / `max_turn_requests` 这类非错误收尾都生效（`max_turn_requests` 不判会漏成 max-tokens 成功收尾），空回复语义仍只在 `end_turn` 且无输出时触发。命中即 `#fail({ code, status: 400 }, clean = true)`：**400 曾以「回答」形式冒充成功，现在转为可行动错误**；默认不自动重试（本 provider 不声明可安全重放的错误码，见 adapter 的重试说明），用户换到 Google 支持地区的出口后自行重试。回答里解释或引用这行文案（含反引号包裹）不会误判；已产出的文本仍照旧流给宿主，不动队列。
+- 新增旁路诊断事件：命中时向 `~/.local/state/dsh-antigravity-acp/location-events.jsonl` 追加一行（`DSH_ANTIGRAVITY_LOCATION_EVENTS` 可覆盖；目录 `0700`、文件 `0600`），字段只有 `ts` / `code` / `status` / 固定短描述 / `pid`，不含 prompt、模型输出与会话标识；写失败只丢这一行，不影响回合结果。外部守护可据此把当前出口标记为地区不合格。
+- 测试：新增 `tests/prompt-turn.test.ts`（23 例，fake `AgentLink` + 临时事件目录）：单块与多块拆分、首尾换行/CRLF/VS16/句末句号与内部空白归一、反引号包裹与前后解释等负向、code 500 或文案不同不命中、仅思考块仍是 `AGY_EMPTY_RESPONSE`、`max_turn_requests` / `max_tokens` 收尾时同样命中并写事件（正常文本仍是 max-tokens）、aborted 优先不被改写、标题生成一次性请求、续轮复位、事件行追加与脱敏字段、事件写失败仍返回同一 error finish。
+- **兼容 DSH 0.3.x（2026-12-12 同期 `main` 支线，分支合并后保留）**：三条 `dsh-*` peer 范围放宽为 `>=0.2.0-rc.1 <0.4.0-0` 并新增 `engines.dsh: ">=0.2.2-alpha.3 <0.4.0-0"`。DSH 的 `evaluatePluginCompatibility` 在存在 `engines.dsh` 时只读它、忽略 peer（按 `includePrerelease: true` 匹配），因此 `0.3.0-alpha.1` 不再被判 incompatible 而 `skipping profile bundle`；peer 的宽范围保留给安装期解析。业务代码未改（`LlmAdapter`、`ctx.subprocess`、`TypertRemoteService` 与 client `inject` 目标在 0.3.0-alpha.1 中无变化）；`tests/manifest-compat.test.ts` 的断言改为覆盖 0.2.x + 0.3.x、排除 0.4.x，并新增 `engines.dsh` 覆盖断言。该支线原验证为 `npm run check` 全绿与 DSH 0.3.0-alpha.1 排练 profile 装入后不再跳过加载。
 
 ## 0.3.2-fork.9 · 2026-11-25（kaijia323 fork）
 

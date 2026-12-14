@@ -1,4 +1,5 @@
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { agyError } from '../agy-error.js'
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { AcpLifecycleSnapshot } from '../runtime/lifecycle.js'
 import type { AntigravityAcpAdapter } from '../adapter/antigravity-adapter.js'
@@ -62,7 +63,7 @@ export class ConversationWorkers extends LlmAdapter {
   override async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     const models = await Promise.all(this.slots.map(s => s.worker.adapter.resolveModel(provider, model, signal)))
     const first = models[0]
-    if (!first) throw new LlmError('ACP 没有可用的模型元数据', 'AGY_MODEL_UNAVAILABLE')
+    if (!first) throw agyError('ACP 没有可用的模型元数据', 'AGY_MODEL_UNAVAILABLE')
     const known = models.find(m => m.name !== m.id)
     const reasoning = mergeReasoning(models)
     const modalities = models.every(m => m.inputModalities !== undefined)
@@ -85,11 +86,11 @@ export class ConversationWorkers extends LlmAdapter {
   }
 
   override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
-    if (this.closed) throw new LlmError('ACP 插件已卸载', 'AGY_LINK_CLOSED')
-    if (signal?.aborted) throw new LlmError('ACP 请求已取消', AGY_TURN_ERROR.ABORTED)
+    if (this.closed) throw agyError('ACP 插件已卸载', 'AGY_LINK_CLOSED')
+    if (signal?.aborted) throw agyError('ACP 请求已取消', AGY_TURN_ERROR.ABORTED)
     while (!this.prepared) {
-      if (this.closed) throw new LlmError('ACP 插件已卸载', 'AGY_LINK_CLOSED')
-      if (signal?.aborted) throw new LlmError('ACP 请求已取消', AGY_TURN_ERROR.ABORTED)
+      if (this.closed) throw agyError('ACP 插件已卸载', 'AGY_LINK_CLOSED')
+      if (signal?.aborted) throw agyError('ACP 请求已取消', AGY_TURN_ERROR.ABORTED)
       if (!this.preparation) {
         const controller = new AbortController()
         const generation = this.preparationGeneration
@@ -112,13 +113,13 @@ export class ConversationWorkers extends LlmAdapter {
         if (!this.preparationWaiters && !this.prepared) this.preparationAbort?.abort()
       }
     }
-    if (this.closed) throw new LlmError('ACP 插件已卸载', 'AGY_LINK_CLOSED')
+    if (this.closed) throw agyError('ACP 插件已卸载', 'AGY_LINK_CLOSED')
     return { model: await this.resolveModel(provider, model, signal), stream: options => this.stream(options) }
   }
 
   override async *stream(options: GenerateOptions): AsyncGenerator<StreamChunk> {
-    if (this.closed) throw new LlmError('ACP 插件已卸载', 'AGY_LINK_CLOSED')
-    if (options.signal?.aborted) throw new LlmError('ACP 请求在发起前已取消', AGY_TURN_ERROR.ABORTED)
+    if (this.closed) throw agyError('ACP 插件已卸载', 'AGY_LINK_CLOSED')
+    if (options.signal?.aborted) throw agyError('ACP 请求在发起前已取消', AGY_TURN_ERROR.ABORTED)
     const slot = this.takeWorker(options)
     try {
       // 握手失败或取消也必须归还连接，不能把某条链接永久占住。
@@ -202,10 +203,10 @@ export class ConversationWorkers extends LlmAdapter {
    * 标题这类一次性请求**不新建进程**，没有空闲链接时直接报错，让宿主保留兜底标题。
    */
   private takeWorker(options?: GenerateOptions): Slot {
-    if (this.closed) throw new LlmError('ACP 插件已卸载', 'AGY_LINK_CLOSED')
+    if (this.closed) throw agyError('ACP 插件已卸载', 'AGY_LINK_CLOSED')
     const slot = this.select(options)
     if (slot) { slot.leased = true; return slot }
-    throw new LlmError('没有空闲的 ACP 连接，标题请求已跳过', 'AGY_NO_IDLE_WORKER')
+    throw agyError('没有空闲的 ACP 连接，标题请求已跳过', 'AGY_NO_IDLE_WORKER')
   }
 
   /** 只有普通聊天轮参与粘性；标题/压缩等一次性请求不占用会话绑定。 */
@@ -273,7 +274,7 @@ function mergeReasoning(models: readonly LlmResolvedModelInfo[]): LlmResolvedMod
 function waitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise
   return new Promise((resolve, reject) => {
-    const abort = (): void => { cleanup(); reject(new LlmError('ACP 请求已取消', AGY_TURN_ERROR.ABORTED)) }
+    const abort = (): void => { cleanup(); reject(agyError('ACP 请求已取消', AGY_TURN_ERROR.ABORTED)) }
     const cleanup = (): void => signal.removeEventListener('abort', abort)
     signal.addEventListener('abort', abort, { once: true })
     promise.then(value => { cleanup(); resolve(value) }, error => { cleanup(); reject(error) })

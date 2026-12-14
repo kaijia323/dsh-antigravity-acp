@@ -40,8 +40,19 @@ export interface AntigravityHostConfig {
    * 独立于 requestTimeoutMs，默认 5 分钟。
    */
   authTimeoutMs?: number
-  /** 单轮 session/prompt 的等待上限（毫秒）；ACP 回合可能很长，默认 30 分钟。 */
+  /**
+   * 单个 session/prompt 的**总时长**上限（毫秒）；0 表示不设总上限（默认）。
+   * 默认不设任何总时长上限；需要硬上限时显式设置，空转回收由用户手动停止
+   * 或显式开启的 `promptIdleTimeoutMs` 负责。
+   */
   promptTimeoutMs?: number
+  /**
+   * 单个 session/prompt 连续多久没有收到任何 ACP 活动就判定上游卡住并取消（毫秒）。
+   * 活动包括 session/update、权限请求与工具调用；等待 DSH 执行工具结果期间暂停
+   * 计时（工具可能执行很久）。0 表示关闭（默认，不自动判定超时）；需要卡死
+   * 保护时可显式设为 300000（5 分钟）之类的值。
+   */
+  promptIdleTimeoutMs?: number
   /**
    * session/new 与 session/resume 的请求上限（毫秒），默认 120 秒。
    * 与通用 requestTimeoutMs 分开：官方 agent 冷启动、同账号多 worker 并发时，
@@ -165,7 +176,8 @@ export const Config = Schema.object({
   requestTimeoutMs: Schema.natural().default(30_000).description('单个 ACP 请求默认超时（毫秒）'),
   handshakeTimeoutMs: Schema.natural().min(1000).default(120_000).description('initialize 握手等待上限（毫秒）；官方进程冷启动（解压、杀软扫描）可能超过 1 分钟'),
   authTimeoutMs: Schema.natural().default(300_000).description('authenticate（需人工在浏览器完成 OAuth 授权）的等待上限（毫秒）'),
-  promptTimeoutMs: Schema.natural().default(1_800_000).description('单轮 session/prompt 的等待上限（毫秒）'),
+  promptTimeoutMs: Schema.natural().default(0).description('单个 session/prompt 的总时长上限（毫秒）；0 表示不设总上限（默认）。长时间但持续有活动的回合不会被掐断'),
+  promptIdleTimeoutMs: Schema.natural().default(0).description('单个 session/prompt 连续没有收到任何 ACP 活动的等待上限（毫秒）；0 表示关闭（默认，不自动超时）；等待 DSH 执行工具结果期间暂停计时。需要卡死保护时可显式设为 300000（5 分钟）'),
   sessionTimeoutMs: Schema.natural().min(1000).default(120_000).description('session/new 与 session/resume 的请求上限（毫秒）；默认 120 秒，官方 agent 冷启动 / 多 worker 并发时 30 秒默认值不够'),
   bridgeParkSettleMs: Schema.natural().default(50).description('并发 MCP tools/call 的聚合窗口（毫秒）'),
   modelOverrides: Schema.dict(ModelOverrideSchema).default({}).volatile().description('按模型 ID 的目录设置（是否显示、显示名、官方模型 ID 映射）；只作用于目录中已存在的模型') as Schema<
