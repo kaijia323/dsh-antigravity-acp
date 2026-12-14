@@ -45,6 +45,8 @@
 | 28 | 官方 ACP `session/new` 在冷启动 / 多 worker 并发时可能超过 30 秒 | `adapter/antigravity-adapter.ts`（`sessionTimeoutMs`） | ✅ | 真机 2026-11-19 15:07 子代理报 `ACP 请求超时（30000ms）: session/new`；同机 15:23 以 120 秒上限成功建立 Gemini 子代理并返回 `OK` |
 | 29 | 工具续轮中把文本附到最后一条工具结果，agent 会在同一 prompt 内看到并回应 | `adapter/antigravity-adapter.ts`（`tailDeliveryNote`） | ✅ | 真机 2026-11-19 15:23：steer「额外告诉我 6*7」→ 助手回复 `6 × 7 = 42`（该内容只出现在 steer 中） |
 | 30 | 1.5.13 `agy acp`（Go）的 MCP 权限请求**不带** `_meta.is_mcp_tool_call`/`_meta.mcp`：`toolCall.name = "mcp_<server>_<tool>"`、`title = "Run mcp_<server>_<tool>"`（无问号）、`rawInput` 带服务端注入的 `toolSummary`，options 为 `allow_once`/`reject_once` | `adapter/permission-handoff.ts` | ✅ | 2026-11-20 真机探针（隔离 HOME 逐字段 dump）：`mcp_dsh-tools_echo_probe` / `Run mcp_dsh-tools_echo_probe`；修复前拒绝 → 上游取消、修复后 `allow_once` → 工具续轮；回归用例 `tests/real-tool-permission.test.ts` |
+| 31 | 长回合中官方 agent 会持续产生 ACP `session/update` 活动（思考 / 文本 / 工具调用）；可选的静默看门狗「连续 N 分钟无活动才判卡住」是插件策略（默认关闭），不是官方限制 | `adapter/prompt-turn.ts`（`promptIdleTimeoutMs`） | ✅ | 2026-12-14 真机 DSH 会话 `session-60faf28d` 第 4 轮：30 分钟内 256 步 / 255 次工具调用（DSH 会话日志），工具调用经 ACP `session/update` 交付；最大相邻活动间隔未单独测量，默认不启用，可显式配置阈值 |
+| 32 | 取消 / 看门狗超时收到 `cancelled` 应答后，同一 ACP 会话保留原 MCP 桥连接与 token 可继续调用 DSH 工具 | `adapter/antigravity-adapter.ts`（中断保留不 `invalidateRound`）、`bridge/mcp-bridge.ts` | ✅ | 2026-12-14 真机 `AGY_REAL_ACP=1 npx vitest run tests/real-interrupt-reuse.test.ts` 通过（隔离账号 HOME，`agy` 1.5.30）：工具等待 22s > `promptIdleTimeoutMs` 20s 仍完成；取消确认后下一轮 `复用 ACP 会话` 并再次调用 `echo_probe` 得到 `pong:after-cancel`；另有 `tests/interruption-reuse.test.ts` 假 AgentLink 覆盖内存复用与跨 adapter resume |
 
 ## 优先验证顺序（按“错了会怎样”排序）
 

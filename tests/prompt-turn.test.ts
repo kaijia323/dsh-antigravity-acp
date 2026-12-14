@@ -10,7 +10,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PromptRequest, PromptResponse, SessionNotification, StopReason } from '@agentclientprotocol/sdk'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { AgentLink } from '../src/protocol/agent-link.js'
@@ -30,15 +30,36 @@ interface Harness {
   /** 以给定 stopReason 完成当前在途的 session/prompt。 */
   settle(response: PromptResponse): void
   terminated: TerminalRecord[]
+  /** 当前回合发出的 session/cancel 次数与 sessionId。 */
+  cancels: string[]
+  /** 传给 AgentLink.prompt 的请求选项（超时由 PromptTurn 的看门狗接管）。 */
+  promptOptions: Array<{ timeoutMs?: number; signal?: AbortSignal }>
 }
 
-function createHarness(options: { oneShot?: boolean; hasPending?: () => boolean } = {}): Harness {
-  const pending: Array<(response: PromptResponse) => void> = []
+function createHarness(options: {
+  oneShot?: boolean
+  hasPending?: () => boolean
+  promptTimeoutMs?: number
+  promptIdleTimeoutMs?: number
+} = {}): Harness {
+  const pending: Array<{ resolve(response: PromptResponse): void; reject(error: Error): void }> = []
+  const cancels: string[] = []
+  const promptOptions: Array<{ timeoutMs?: number; signal?: AbortSignal }> = []
   const link = {
-    prompt(_params: PromptRequest): Promise<PromptResponse> {
-      return new Promise<PromptResponse>((resolve) => { pending.push(resolve) })
+    prompt(_params: PromptRequest, requestOptions?: { timeoutMs?: number; signal?: AbortSignal }): Promise<PromptResponse> {
+      promptOptions.push(requestOptions ?? {})
+      return new Promise<PromptResponse>((resolve, reject) => {
+        pending.push({ resolve, reject })
+        // 模拟 AgentLink 的 signal 语义：中止时拒绝在途 prompt（生产中还会发 $/cancel_request）。
+        requestOptions?.signal?.addEventListener('abort', () => {
+          reject(new Error('ACP 请求被中止: session/prompt'))
+        }, { once: true })
+      })
     },
-    cancel(): Promise<void> { return Promise.resolve() },
+    cancel(sessionId: string): Promise<void> {
+      cancels.push(sessionId)
+      return Promise.resolve()
+    },
   }
   const bridge = {
     toolNames: () => [],
@@ -51,7 +72,8 @@ function createHarness(options: { oneShot?: boolean; hasPending?: () => boolean 
   const turn = new PromptTurn(SESSION_ID, {
     link: link as unknown as AgentLink,
     bridge,
-    promptTimeoutMs: 5_000,
+    promptTimeoutMs: options.promptTimeoutMs ?? 5_000,
+    ...(options.promptIdleTimeoutMs === undefined ? {} : { promptIdleTimeoutMs: options.promptIdleTimeoutMs }),
     parkSettleMs: 5,
     ...(options.oneShot ? { oneShot: true } : {}),
     onTerminate: (reason, info) => { terminated.push({ reason, info }) },
@@ -59,11 +81,13 @@ function createHarness(options: { oneShot?: boolean; hasPending?: () => boolean 
   return {
     turn,
     settle(response) {
-      const resolve = pending.at(-1)
-      if (!resolve) throw new Error('本回合没有在途的 session/prompt')
-      resolve(response)
+      const entry = pending.at(-1)
+      if (!entry) throw new Error('本回合没有在途的 session/prompt')
+      entry.resolve(response)
     },
     terminated,
+    cancels,
+    promptOptions,
   }
 }
 
@@ -128,6 +152,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   if (previousEventsPath === undefined) delete process.env.DSH_ANTIGRAVITY_LOCATION_EVENTS
   else process.env.DSH_ANTIGRAVITY_LOCATION_EVENTS = previousEventsPath
   rmSync(tempRoot, { recursive: true, force: true })
@@ -305,5 +330,146 @@ describe('PromptTurn：agy 把 400 地理限制当回答文本回吐', () => {
     expect(finishReason(chunks)).toEqual(apiLocationError())
     expect(harness.terminated[0]?.info).toEqual({ clean: true })
     expect(statSync(blocked).isDirectory()).toBe(true)
+  })
+})
+
+describe('PromptTurn：活动看门狗（静默超时 / 总时长上限）', () => {
+  it('连续静默超过 promptIdleTimeoutMs → AGY_PROMPT_IDLE_TIMEOUT，并请求取消且结束在途请求', async () => {
+    vi.useFakeTimers()
+    const harness = createHarness({ promptTimeoutMs: 0, promptIdleTimeoutMs: 1_000 })
+    harness.turn.startPrompt([{ type: 'text', text: '你好' }])
+    const drained = drain(harness.turn)
+
+    await vi.advanceTimersByTimeAsync(999)
+    expect(harness.terminated).toHaveLength(0)
+    expect(harness.cancels).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(1)
+    const chunks = await drained
+
+    expect(finishReason(chunks)).toEqual({
+      kind: 'error',
+      failure: expect.objectContaining({
+        code: AGY_TURN_ERROR.PROMPT_IDLE_TIMEOUT,
+        message: expect.stringContaining('1000ms'),
+      }),
+    })
+    expect(harness.terminated).toHaveLength(1)
+    expect(harness.terminated[0]?.info).toEqual({ timedOut: true })
+    expect(harness.cancels).toEqual([SESSION_ID])
+    // 传输层 deadline 已交给 PromptTurn 管理；看门狗只发 session/cancel，
+    // 在途 prompt 请求保留给 agent 的 `cancelled` 应答（取消确认）。
+    expect(harness.promptOptions[0]?.timeoutMs).toBe(0)
+    expect(harness.promptOptions[0]?.signal).toBeUndefined()
+  })
+
+  it('持续有 ACP 活动时会重置静默计时：总时长远超静默上限仍可正常完成', async () => {
+    vi.useFakeTimers()
+    const harness = createHarness({ promptTimeoutMs: 0, promptIdleTimeoutMs: 1_000 })
+    harness.turn.startPrompt([{ type: 'text', text: '你好' }])
+
+    await vi.advanceTimersByTimeAsync(800)
+    harness.turn.handleSessionUpdate(thoughtChunk('思考中'))
+    await vi.advanceTimersByTimeAsync(800)
+    harness.turn.handleSessionUpdate(textChunk('回答中'))
+    await vi.advanceTimersByTimeAsync(800)
+    harness.settle({ stopReason: 'end_turn' })
+    const chunks = await drain(harness.turn)
+
+    expect(finishReason(chunks)).toEqual({ kind: 'stop' })
+    expect(harness.terminated).toHaveLength(0)
+    expect(harness.cancels).toHaveLength(0)
+  })
+
+  it('等待 DSH 执行工具结果期间暂停静默计时；resume 后重新计时', async () => {
+    vi.useFakeTimers()
+    let pending = true
+    const harness = createHarness({
+      promptTimeoutMs: 0,
+      promptIdleTimeoutMs: 1_000,
+      hasPending: () => pending,
+    })
+    harness.turn.startPrompt([{ type: 'text', text: '你好' }])
+    harness.turn.handleParked({ callId: 'call-1', name: 'read', arguments: '{}' })
+    await vi.advanceTimersByTimeAsync(5)
+    const first = await drain(harness.turn)
+    expect(finishReason(first)).toEqual({ kind: 'tool-calls' })
+
+    // 工具执行 10 秒：远超过静默上限，但工具等待不应触发看门狗。
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(harness.terminated).toHaveLength(0)
+    expect(harness.cancels).toHaveLength(0)
+
+    pending = false
+    harness.turn.resume()
+    const second = drain(harness.turn)
+    await vi.advanceTimersByTimeAsync(1_000)
+    const chunks = await second
+    expect(finishReason(chunks)).toEqual({
+      kind: 'error',
+      failure: expect.objectContaining({ code: AGY_TURN_ERROR.PROMPT_IDLE_TIMEOUT }),
+    })
+  })
+
+  it('promptTimeoutMs 是可选的总时长上限：持续有活动也会到点失败', async () => {
+    vi.useFakeTimers()
+    const harness = createHarness({ promptTimeoutMs: 1_000, promptIdleTimeoutMs: 0 })
+    harness.turn.startPrompt([{ type: 'text', text: '你好' }])
+    const drained = drain(harness.turn)
+    await vi.advanceTimersByTimeAsync(500)
+    harness.turn.handleSessionUpdate(textChunk('仍在输出'))
+    await vi.advanceTimersByTimeAsync(500)
+    const chunks = await drained
+
+    expect(finishReason(chunks)).toEqual({
+      kind: 'error',
+      failure: expect.objectContaining({ code: AGY_TURN_ERROR.PROMPT_TIMEOUT }),
+    })
+    expect(harness.cancels).toEqual([SESSION_ID])
+  })
+
+  it('等待工具结果期间总时长也暂停，resume 后只继续剩余预算', async () => {
+    vi.useFakeTimers()
+    let pending = true
+    const harness = createHarness({
+      promptTimeoutMs: 1_000,
+      promptIdleTimeoutMs: 0,
+      hasPending: () => pending,
+    })
+    harness.turn.startPrompt([{ type: 'text', text: '你好' }])
+    await vi.advanceTimersByTimeAsync(400)
+    harness.turn.handleParked({ callId: 'call-1', name: 'read', arguments: '{}' })
+    await vi.advanceTimersByTimeAsync(5)
+    expect(finishReason(await drain(harness.turn))).toEqual({ kind: 'tool-calls' })
+
+    // 工具执行 10 秒不消耗总时长预算。
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(harness.terminated).toHaveLength(0)
+
+    pending = false
+    harness.turn.resume()
+    const drained = drain(harness.turn)
+    // 已消耗约 405ms（含 park 聚合窗口），剩余预算应小于 600ms、明显大于 590ms。
+    await vi.advanceTimersByTimeAsync(590)
+    expect(harness.terminated).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(10)
+    const chunks = await drained
+    expect(finishReason(chunks)).toEqual({
+      kind: 'error',
+      failure: expect.objectContaining({ code: AGY_TURN_ERROR.PROMPT_TIMEOUT }),
+    })
+  })
+
+  it('promptTimeoutMs=0 且 promptIdleTimeoutMs=0 时不设任何时长限制', async () => {
+    vi.useFakeTimers()
+    const harness = createHarness({ promptTimeoutMs: 0, promptIdleTimeoutMs: 0 })
+    harness.turn.startPrompt([{ type: 'text', text: '你好' }])
+    await vi.advanceTimersByTimeAsync(60 * 60_000)
+    expect(harness.terminated).toHaveLength(0)
+    expect(harness.cancels).toHaveLength(0)
+
+    harness.turn.handleSessionUpdate(textChunk('想好了'))
+    harness.settle({ stopReason: 'end_turn' })
+    const chunks = await drain(harness.turn)
+    expect(finishReason(chunks)).toEqual({ kind: 'stop' })
   })
 })

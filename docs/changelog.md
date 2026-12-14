@@ -4,6 +4,18 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 0.3.2-fork.13 · 2026-12-14（kaijia323 fork）
+
+- **按反馈默认关闭静默超时，默认真正不设任何自动时长限制**：`promptIdleTimeoutMs` 默认由 `300000` 改为 `0`，与 `promptTimeoutMs: 0` 一起使默认行为变为「只有用户手动停止或连接异常才结束长回合」。需要上游卡死保护时显式配置 `promptIdleTimeoutMs`（例如 `300000`）即可；该看门狗仍按 ACP 活动重置计时、等待 DSH 工具结果期间暂停计时，并按取消确认链路保留会话。`settings-schema` 与 `configuration.md` / `reference.md` / `claims.md` / `README` 已同步默认值。其余 fork.12 的取消/超时中断恢复与测试不变。
+
+## 0.3.2-fork.12 · 2026-12-14（kaijia323 fork）
+
+- **修复：30 分钟墙钟把仍在推进的长回合整轮掐断。** 根因是 `promptTimeoutMs` 默认 `1800000` 并被直接传给 `session/prompt` 的请求超时：一轮对话里的所有工具调用/续轮共用一个 ACP prompt，所以 30 分钟是整轮墙钟而不是单步超时。真机证据：2026-12-14 DSH 会话 `session-60faf28d` 第 4 轮 10:20:17→10:50:17 正好 30:00 报 `AGY_REQUEST_TIMEOUT`（256 步 / 255 次工具调用），下一轮只能走有界历史重放并出现 `AGY_EMPTY_RESPONSE`；宿主本身没有该时长限制（已核查已安装 DSH 0.3.0-rc.2 的 agent-loop / llm 重试路径）。
+- **默认取消整轮总时长上限，改为活动/静默超时**：新增 `promptIdleTimeoutMs`（默认 `300000`，5 分钟）——任何 `session/update`、权限请求或工具调用都会重置计时，连续无 ACP 活动才判卡住；`finish(tool-calls)` 后等待 DSH 执行工具结果期间静默计时暂停（工具可能跑很久）。`promptTimeoutMs` 默认改为 `0`（不设总上限），作为可选的总处理时长上限；等待工具结果期间也暂停并保留剩余预算。标题 / 压缩仍保留 90 秒 / 10 分钟的独立墙钟上限。`0` 现在是「关闭」，不再是立即超时；`AgentLinkRequestOptions.timeoutMs <= 0` 同样关闭传输层 deadline，`session/prompt` 改由 `PromptTurn` 自己的看门狗负责。
+- **新错误码与取消语义**：看门狗触发时发 `session/cancel`，以 `AGY_PROMPT_IDLE_TIMEOUT` / `AGY_PROMPT_TIMEOUT` 结束本轮；与用户取消一样等待 `cancelGraceMs` 内的 `cancelled` 应答，不再只在本地立即拒绝 prompt 请求。
+- **修复：取消 / 超时后「保留会话」实际不可用，续聊被迫整段重放。** 旧实现中断时仍 `bridge.invalidateRound`（清空 owner/token/tools），下一轮 `usesTools` 守卫直接丢弃带工具会话；在途 prompt 又把磁盘映射删掉，所以下一轮只能有界重放。现在中断确认停止后保留进程、桥授权与会话，映射以 `cancelled: true` 落盘；下一轮（含换 worker / 重启）用 `session/resume` 接回，跳过中断轮 `outputHash` 校验，只发送新增用户输入；DSH 在中断时补记的旧工具结果不再重复投递。宽限内未确认才回收进程并删除中断映射，随后才进入有界重放兜底。`tests/interruption-reuse.test.ts` 用假 AgentLink + 真实 adapter/桥/映射覆盖「用户取消后内存复用」与「静默超时后跨 adapter resume」两条路径。
+- **测试与文档**：新增 `prompt-turn.test.ts` 看门狗用例（活动重置、工具等待暂停静默与总时长、剩余预算续计、`0` 关闭、超时发 cancel）、`agent-link.test.ts` 的 `timeoutMs: 0` 用例、`session-map.test.ts` 的 `cancelled` 字段往返、假 AgentLink 的 `interruption-reuse.test.ts`；真机复跑 `tests/real-interrupt-reuse.test.ts` 通过（工具等待 22s > idle 20s 未被误杀；取消确认后下一轮复用会话并再次调用 `echo_probe`），`tests/real-tool-permission.test.ts` 同轮通过；同步 `settings.ts`、`configuration.md`、`reference.md`、`claims.md`（#31 `session/update` 活动、#32 取消后保留桥连接升级为真机实测）与 `development.md`。
+
 ## 0.3.2-fork.10 · 2026-12-04（kaijia323 fork）
 
 - **修复：agy 在出口被 Google 地理拒绝时，把 API 错误当成正常回答文本回吐，整轮被当成成功 `stop`。** `agy` 1.5.23 在这种情况下经 `agent_message_chunk` 发出 `⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.`，prompt 本身以 `end_turn`（实测也会以 `max_turn_requests` 收尾）正常应答；旧实现只在「end_turn 且没有可见输出」时报 `AGY_EMPTY_RESPONSE`，于是这段文案被当回答交付，宿主 `llm-retry` 永远收不到 error，一次 400 废掉整轮。标题生成路径同源，会把该文案直接写成会话标题（真实发生过）。

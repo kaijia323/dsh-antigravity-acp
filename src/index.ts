@@ -671,6 +671,7 @@ export function apply(ctx: Context, input: AntigravityPluginConfig): void {
         active.bridgeTeardown = teardown
       },
       promptTimeoutMs: config.promptTimeoutMs,
+      promptIdleTimeoutMs: config.promptIdleTimeoutMs,
       sessionTimeoutMs: config.sessionTimeoutMs,
       parkSettleMs: config.bridgeParkSettleMs,
       modelOverrides: config.modelOverrides,

@@ -176,6 +176,28 @@ describe('AgentLink 超时与取消', () => {
     await link.close()
   })
 
+  it('timeoutMs: 0 关闭传输层 deadline，请求不会自行超时', async () => {
+    const pair = fakePair()
+    pumpAgent(pair, async (message, reply) => {
+      if (message.method === 'initialize') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
+      }
+      // session/prompt 故意装聋：由调用方看门狗或 close 结束，而不是 20ms 默认超时。
+    })
+    const link = new AgentLink({ stream: pair.stream, requestTimeoutMs: 20 })
+    link.start()
+    await link.initialize()
+    const outcome = link.request('session/prompt', {}, { timeoutMs: 0 })
+      .then(() => 'resolved', (error: AgentLinkError) => error.code)
+    const early = await Promise.race([
+      outcome,
+      new Promise<string>((resolve) => setTimeout(() => resolve('pending'), 60)),
+    ])
+    expect(early).toBe('pending')
+    await link.close()
+    expect(await outcome).toBe(AGY_LINK_ERROR.LINK_CLOSED)
+  })
+
   it('authenticate 走独立的 authTimeoutMs，不被普通请求超时掐断', async () => {
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {

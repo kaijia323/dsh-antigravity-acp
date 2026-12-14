@@ -48,6 +48,10 @@ export const AGY_TURN_ERROR = {
   REFUSED: 'AGY_AGENT_REFUSED',
   /** 本回合没有等待回喂的 park 调用，却收到了续轮回喂请求。 */
   NO_PENDING_TOOL_CALL: 'AGY_NO_PENDING_TOOL_CALL',
+  /** 本回合连续超过 promptIdleTimeoutMs 没有任何 ACP 活动，判定上游卡住。 */
+  PROMPT_IDLE_TIMEOUT: 'AGY_PROMPT_IDLE_TIMEOUT',
+  /** 本回合总时长超过 promptTimeoutMs（可选的总墙钟上限）。 */
+  PROMPT_TIMEOUT: 'AGY_PROMPT_TIMEOUT',
   /** 官方宣告 end_turn，但没有可见文本/工具调用；不能冒充成功。 */
   EMPTY_RESPONSE: 'AGY_EMPTY_RESPONSE',
   /**
@@ -97,8 +101,17 @@ export interface PromptTurnOptions {
   link: AgentLink
   /** 本回合使用的 MCP 工具桥。 */
   bridge: McpToolBridge
-  /** session/prompt 的等待上限（毫秒）。 */
+  /**
+   * 本回合 `session/prompt` 的总时长上限（毫秒）；0 表示不设总上限。
+   * 不再作为 AgentLink 的传输层超时：传输层由 PromptTurn 自己管理取消与看门狗。
+   */
   promptTimeoutMs: number
+  /**
+   * 本回合连续多久没有收到任何 ACP 活动（session/update / 权限 / 工具调用）
+   * 就判定卡住并取消（毫秒）；0 表示关闭。等待 DSH 执行工具结果期间暂停计时
+   * （工具可能执行几分钟到几十分钟），收到新活动会重新计时。缺省 0。
+   */
+  promptIdleTimeoutMs?: number
   /** 并发 park 的聚合窗口（毫秒）。 */
   parkSettleMs: number
   /**
@@ -110,11 +123,13 @@ export interface PromptTurnOptions {
   /** config_option_update 的观察者（用于刷新模型目录）。 */
   onConfigOptions?(options: readonly SessionConfigOption[]): void
   /**
-   * 未自然结束的回合失败/取消：由 adapter 回收受管运行时，不依赖对端实现取消。
+   * 未自然结束的回合失败/取消：由 adapter 决定回收或等待取消确认。
    * `info.clean === true` 表示 prompt 已**正常应答**的干净失败（refusal / 空回复 /
    * 未知 stopReason）：agent 状态自洽，调用方可以复用链接而不必回收。
+   * `info.aborted` / `info.timedOut` 表示回合由调用方取消或看门狗超时中断：
+   * 调用方应发 `session/cancel` 并等 agent 确认，不要立即回收。
    */
-  onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean }): void
+  onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean; timedOut?: boolean }): void
   /** prompt 已应答（含取消应答）时回调；adapter 用它确认「取消是否真的生效」。 */
   onPromptSettled?(turn: PromptTurn, response?: PromptResponse): void
   /** 尚未终止回合的一次拒绝；permission 不等于原生 fs/terminal，不能据此做身份判断。 */
@@ -136,6 +151,7 @@ export class PromptTurn {
   readonly #link: AgentLink
   readonly #bridge: McpToolBridge
   readonly #promptTimeoutMs: number
+  readonly #promptIdleTimeoutMs: number
   readonly #parkSettleMs: number
   /** 一次性请求：不接受 park，出现工具调用时立即失败而不是等一次不会来的回喂。 */
   readonly #oneShot: boolean
@@ -164,6 +180,11 @@ export class PromptTurn {
   #aborted = false
   #truncated = false
   #parkTimer: ReturnType<typeof setTimeout> | undefined
+  #absoluteTimer: ReturnType<typeof setTimeout> | undefined
+  #idleTimer: ReturnType<typeof setTimeout> | undefined
+  /** 总时长上限剩余预算：等待 DSH 工具结果期间暂停，resume 后接着计时。 */
+  #absoluteRemainingMs = 0
+  #absoluteStartedAt = 0
   #abortCleanup: (() => void) | undefined
   #terminated = false
   #hasOutput = false
@@ -186,6 +207,7 @@ export class PromptTurn {
     this.#link = options.link
     this.#bridge = options.bridge
     this.#promptTimeoutMs = options.promptTimeoutMs
+    this.#promptIdleTimeoutMs = Math.max(0, options.promptIdleTimeoutMs ?? 0)
     this.#parkSettleMs = options.parkSettleMs
     this.#oneShot = options.oneShot === true
     this.#onConfigOptions = options.onConfigOptions
@@ -228,12 +250,14 @@ export class PromptTurn {
    */
   noteUsage(usage: TokenUsage): void {
     if (this.#terminated || this.#promptSettled) return
+    this.#touchActivity()
     this.#observedUsage = usage
   }
 
   /** 把 session/update 交给当前回合（由 adapter 的稳定 handler 转发）。 */
   handleSessionUpdate(notification: SessionNotification): void {
     if (notification.sessionId !== this.sessionId || this.#terminated || this.#promptSettled) return
+    this.#touchActivity()
     if (this.#roundEnded) {
       this.#deferred.push({ kind: 'update', update: notification.update })
       return
@@ -253,6 +277,7 @@ export class PromptTurn {
       this.#reportPermissionDiagnostic(request)
       return { outcome: { outcome: 'cancelled' } }
     }
+    this.#touchActivity()
     const rejection = request.options.find((option) => option.kind === 'reject_once')
       ?? request.options.find((option) => option.kind === 'reject_always')
     const handoff = parsePermissionHandoff(request, {
@@ -313,6 +338,7 @@ export class PromptTurn {
    * 与权限询问同样处理：响应照旧由 AgentLink 回 method-not-found，本回合先继续。
    */
   handleUnexpectedAgentRequest(method: string): void {
+    this.#touchActivity()
     this.#recordNativeRefusal('request', method)
   }
 
@@ -334,7 +360,11 @@ export class PromptTurn {
       return
     }
     this.#promptStarted = true
-    const prompt = this.#link.prompt({ sessionId: this.sessionId, prompt: content }, { timeoutMs: this.#promptTimeoutMs })
+    // 传输层不再用固定墙钟：由 PromptTurn 的活动/总时长看门狗决定何时取消。
+    // 不在取消时立刻中止请求 Promise——agent 对 session/cancel 的 `cancelled`
+    // 应答是取消已生效的证据（cancelGraceMs），也是保留会话的前提。
+    const prompt = this.#link.prompt({ sessionId: this.sessionId, prompt: content }, { timeoutMs: 0 })
+    this.#armWatchdogs()
     void this.#drive(prompt)
     if (signal) this.#attachAbort(signal)
   }
@@ -349,6 +379,7 @@ export class PromptTurn {
   /** 桥 park 了新调用：进入当前回合。 */
   handleParked(call: BridgeParkedCall): void {
     if (this.#terminated) return
+    this.#touchActivity()
     if (this.#oneShot) {
       // 一次性请求（标题生成、压缩）的调用方不会回喂工具结果：直接把这次调用
       // 以错误结算，让 agent 立刻拿到工具失败，而不是把 worker 永久占住。
@@ -387,6 +418,10 @@ export class PromptTurn {
     this.#failure = undefined
     this.#aborted = false
     this.#truncated = false
+    // 续轮开始才重新启用静默计时：finish(tool-calls) 之后等待 DSH 执行工具
+    // 结果的时间不算上游卡住。
+    this.#armAbsoluteWatchdog()
+    this.#armIdleWatchdog()
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
     if (signal) this.#attachAbort(signal)
@@ -407,6 +442,7 @@ export class PromptTurn {
       }
     }
     await this.#bridge.deliverResults(results)
+    this.#touchActivity()
   }
 
   /** 消费者侧：取下一个 chunk；undefined 表示本轮（含 finish）已取尽。 */
@@ -431,8 +467,83 @@ export class PromptTurn {
       clearTimeout(this.#parkTimer)
       this.#parkTimer = undefined
     }
+    this.#clearWatchdogs()
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
+  }
+
+  /** 启动本轮看门狗：总时长上限（可选）+ 静默上限（可选）。 */
+  #armWatchdogs(): void {
+    this.#absoluteRemainingMs = this.#promptTimeoutMs
+    this.#armAbsoluteWatchdog()
+    this.#armIdleWatchdog()
+  }
+
+  /** 启动或继续总时长计时；剩余预算由 #absoluteRemainingMs 决定。 */
+  #armAbsoluteWatchdog(): void {
+    this.#clearAbsoluteWatchdog()
+    if (this.#promptTimeoutMs <= 0 || this.#terminated || this.#promptSettled || this.#roundEnded) return
+    const remaining = Math.max(0, this.#absoluteRemainingMs)
+    this.#absoluteStartedAt = Date.now()
+    const timer = setTimeout(() => {
+      this.#absoluteTimer = undefined
+      this.#absoluteRemainingMs = 0
+      this.#fail({
+        code: AGY_TURN_ERROR.PROMPT_TIMEOUT,
+        message: `Antigravity ACP 回合总处理时长超过 ${this.#promptTimeoutMs}ms（promptTimeoutMs），已请求取消；本轮不是成功回复`,
+      }, false, true)
+    }, remaining)
+    timer.unref?.()
+    this.#absoluteTimer = timer
+  }
+
+  /** 等待 DSH 执行工具结果期间暂停总时长计时，resume 时只重新计时剩余预算。 */
+  #pauseAbsoluteWatchdog(): void {
+    if (this.#absoluteTimer === undefined) return
+    const elapsed = Date.now() - this.#absoluteStartedAt
+    this.#absoluteRemainingMs = Math.max(0, this.#absoluteRemainingMs - elapsed)
+    this.#clearAbsoluteWatchdog()
+  }
+
+  /**
+   * 重排静默计时。只有「回合仍在进行、尚未等待 DSH 回喂工具结果」时才计时：
+   * 每次 ACP 活动都会重置，连续静默超过 promptIdleTimeoutMs 才判卡住。
+   */
+  #armIdleWatchdog(): void {
+    this.#clearIdleWatchdog()
+    if (this.#promptIdleTimeoutMs <= 0 || this.#terminated || this.#promptSettled || this.#roundEnded) return
+    const timer = setTimeout(() => {
+      this.#idleTimer = undefined
+      this.#fail({
+        code: AGY_TURN_ERROR.PROMPT_IDLE_TIMEOUT,
+        message: `Antigravity ACP 回合连续 ${this.#promptIdleTimeoutMs}ms 未收到任何 ACP 活动，判定上游卡住并已请求取消（promptIdleTimeoutMs）；本轮不是成功回复`,
+      }, false, true)
+    }, this.#promptIdleTimeoutMs)
+    timer.unref?.()
+    this.#idleTimer = timer
+  }
+
+  /** 收到活动：重置静默计时（等待工具结果的暂停阶段不重排）。 */
+  #touchActivity(): void {
+    if (this.#terminated || this.#promptSettled || this.#roundEnded) return
+    if (this.#idleTimer !== undefined) this.#armIdleWatchdog()
+  }
+
+  #clearAbsoluteWatchdog(): void {
+    if (this.#absoluteTimer === undefined) return
+    clearTimeout(this.#absoluteTimer)
+    this.#absoluteTimer = undefined
+  }
+
+  #clearIdleWatchdog(): void {
+    if (this.#idleTimer === undefined) return
+    clearTimeout(this.#idleTimer)
+    this.#idleTimer = undefined
+  }
+
+  #clearWatchdogs(): void {
+    this.#clearAbsoluteWatchdog()
+    this.#clearIdleWatchdog()
   }
 
   async #drive(prompt: Promise<PromptResponse>): Promise<void> {
@@ -537,19 +648,25 @@ export class PromptTurn {
    * （refusal / 空回复 / 未知 stopReason）时传入：此时 agent 状态自洽，
    * onTerminate 会带 `info.clean`，调用方可复用链接而不必回收。
    */
-  #fail(failure: LlmFailure, clean = false): void {
+  #fail(failure: LlmFailure, clean = false, timedOut = false): void {
     if (this.#failure) return
     this.#failure = failure
     this.finishRound()
     this.dispose()
     this.#deferred = []
     // 协作式 cancel 仅尽力发送；不能把本地 finish 当成对端已停止的证明。
-    // 即使 prompt 已超时/拒绝，仍回收连接，避免复用残留执行状态。
+    // 这里不中止在途请求 Promise：agent 的 `cancelled` 应答是取消生效的证据，
+    // adapter 据此决定保留会话（中断恢复）还是回收连接（未确认 / 非中断失败）。
     this.#terminated = true
-    if (!this.#promptSettled) void this.#link.cancel(this.sessionId).catch(() => undefined)
+    if (!this.#promptSettled) {
+      // 超时/取消都要通知 agent 停止；不在这里中止请求 Promise，等 agent 的
+      // `cancelled` 应答确认停止（或 adapter 回收连接时由 close 结束它）。
+      void this.#link.cancel(this.sessionId).catch(() => undefined)
+    }
     this.#onTerminate(failure.message, {
       ...(clean ? { clean: true } : {}),
       ...(this.#aborted ? { aborted: true } : {}),
+      ...(timedOut ? { timedOut: true } : {}),
     })
   }
 
@@ -567,6 +684,12 @@ export class PromptTurn {
     this.#wake()
     if (this.#parkTimer) clearTimeout(this.#parkTimer)
     this.#parkTimer = undefined
+    // finish(tool-calls) 之后等待 DSH 执行工具结果：静默计时暂停，总时长上限
+    // 也暂停（resume 时按剩余预算继续）；工具执行很久不能算成上游卡住。
+    if (!this.#promptSettled) {
+      this.#clearIdleWatchdog()
+      this.#pauseAbsoluteWatchdog()
+    }
     // 工具执行期间仍需响应取消；只在 ACP prompt 真正结束时移除 abort 监听。
     if (this.#promptSettled) this.dispose()
   }

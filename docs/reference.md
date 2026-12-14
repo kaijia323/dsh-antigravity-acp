@@ -85,6 +85,12 @@ ACP 连接在首次聊天时按需建立，不提供手动连接 / 预热入口�
 
 同一会话、同一用途的重叠请求串行；保留的工具回合仍归原 worker。同会话同步压缩可回到该 worker，不等待自己的工具结果。原工具结果拥有优先回填路径，不会仅因无关队列已满而被拒绝。`session-title` 与 `compaction` 这类**一次性请求**的调用方不会回喂工具结果：这类回合收到工具调用时立即以错误结算该次调用（不 park），避免 worker 一直处于 busy、既不空闲回收也不释放池位。
 
+## 回合时长、取消与中断恢复
+
+- 一轮 `session/prompt` 可能包含数百步工具调用。插件默认**不设任何自动时长上限**（`promptTimeoutMs: 0`、`promptIdleTimeoutMs: 0`）：长回合只会在用户手动停止或连接异常时结束。需要卡死保护时可显式配置 `promptIdleTimeoutMs`（如 5 分钟）或 `promptTimeoutMs`：任何 `session/update`、权限请求或工具调用都会重置静默计时；`finish(tool-calls)` 后等待 DSH 执行工具结果期间，静默计时与总时长上限都暂停。静默到点发 `session/cancel` 并以 `AGY_PROMPT_IDLE_TIMEOUT` 结束本轮；总时长到点报 `AGY_PROMPT_TIMEOUT`。
+- 看门狗超时与用户取消同样先等 `cancelGraceMs` 内的 `cancelled` 应答：确认后保留进程、桥授权与会话，并把 `sessions.json` 映射标成 `cancelled: true`；下一轮（含换 worker / 重启）优先用 `session/resume` 接回，跳过中断轮的输出指纹校验，只发送新增用户输入，不重放历史；DSH 在中断时补记的旧工具结果不会再投递。未在宽限内确认才回收进程并删除中断映射，下一轮才走有界历史重放兜底。
+- 标题生成与压缩仍分别有 90 秒 / 10 分钟上限（它们不接受工具调用）；这两个上限与活动超时互不替代。
+
 工具链路：
 
 1. 插件通过宿主 `ctx.subprocess` 以 stdio 启动官方 ACP server。
@@ -208,7 +214,8 @@ onefile 临时展开使用用户级根目录内独立的 `runtime/instance-*`，
 | 标题 / 压缩走当前 provider | DSH 用当前模型生成标题、做压缩，各自新建一次 ACP 会话（约 3–20 秒、消耗额度）。 | 标题超时已收紧到 90 秒、压缩 10 分钟；可在 DSH 侧关闭自动标题或改用更便宜的 provider。 |
 | `temperature` / `stop` 不生效 | ACP v1 没有对应会话通道；插件记录警告并忽略，不再整单失败。 | 需要采样控制时使用官方 agent 自身的会话配置。 |
 | 上下文去重 | 相同 producer 的未变化快照/目录/指令与已见召回材料不重复发送；新内容、变化和状态回滚仍发送。 | 不再整类跳过注入；未知来源保守发送。 |
-| 取消后的进程 | `session/cancel` 只是通知；插件等 `cancelGraceMs` 内的 `cancelled` 应答，确认后保留进程与会话（真机实测确认前发新 prompt 会被拒绝），超时未确认才回收。 | 一般无需操作；确认慢的账号可调大 `cancelGraceMs`。 |
+| 取消 / 看门狗超时后的进程 | `session/cancel` 只是通知；插件等 `cancelGraceMs` 内的 `cancelled` 应答，确认后保留进程、桥授权与会话并写入 `cancelled` 映射；未确认才回收并删除中断映射。 | 一般无需操作；确认慢的账号可调大 `cancelGraceMs`。 |
+| 长回合没有可见事件但仍在执行 | 默认不设自动时长上限；只有显式配置 `promptIdleTimeoutMs` 后才在连续无 `session/update` / 权限 / 工具调用时触发；等待 DSH 工具执行期间暂停计时。 | 默认 `0` 已关闭自动超时；若启用了较短的阈值且上游某次模型调用确实长时间静默，调大阈值或设回 0。 |
 | 恢复缓存由其他 Host 占用 / 崩溃残留锁 | 排他租约不可取得时，仅禁用本实例的磁盘恢复，不影响普通聊天；不自动抢锁。 | 使用独立缓存目录，或确认相关 Host 全部退出后清理残留 `sessions.lock`。 |
 | 对端发来畸形 JSON-RPC 帧 | 既没有 `method`、也不是合法响应形状的帧此前会让整条链路判死（在途请求全部报 `AGY_LINK_CLOSED`）。现在只丢弃该帧并写一条告警。 | 看到「已丢弃无法路由的 JSON-RPC 帧」时核对官方 server 版本；单帧丢弃不影响本轮结果。 |
 
@@ -227,10 +234,12 @@ onefile 临时展开使用用户级根目录内独立的 `runtime/instance-*`，
 | `AGY_IMAGE_UNAVAILABLE` / `AGY_INVALID_IMAGE` | 附件服务 / image capability 不在场，或附件引用不一致 | 重新连接检查能力与附件；不要将文字描述误当已发送图片像素。 |
 | `AGY_BRIDGE_INVALID_ARGUMENTS` | 参数别名修正后仍缺必填键 | 按错误中签名补齐；模糊别名不由桥猜测。 |
 | `AGY_EMPTY_RESPONSE` | 上游结束时没有可见文本或工具调用（错误信息会带本回合未识别权限/原生请求次数） | 查看结束原因与 Host 日志；若同时有授权请求被拒，核对 ACP 权限格式是否与插件版本匹配；不把仅思考、进度或空白当成功。 |
+| `AGY_PROMPT_IDLE_TIMEOUT` | 只有显式配置 `promptIdleTimeoutMs` 后才会出现：单轮 `session/prompt` 连续超过该阈值没有任何 ACP 活动，判定上游卡住；插件已发 `session/cancel` 并等待宽限确认 | 若只是长模型调用没有中间事件，可调大 `promptIdleTimeoutMs` 或设 0 关闭；持续出现说明上游/网络挂起。agent 确认停止后下一轮可继续原会话（增量），未确认才走有界重放兜底。 |
+| `AGY_PROMPT_TIMEOUT` | 显式配置的 `promptTimeoutMs` 总处理时长到点（默认 0 不设上限） | 调大或设 0；或改用/开启 `promptIdleTimeoutMs` 做静默检测。 |
 | `AGY_API_LOCATION_UNSUPPORTED` | 上游把「出口地区不支持」的 HTTP 400 当成回答文本经 `agent_message_chunk` 回吐，prompt 仍以 `end_turn` / `max_tokens` / `max_turn_requests` 非错误收尾正常应答：`⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.`。旧版本会把它当成功回答（或 max-tokens 收尾），标题生成甚至会写成会话标题。 | 换一个 Google 支持地区的出口（代理 / 账号地区）后重试；这段文字不是模型回答，默认不自动重试（本 provider 不声明可安全重放的错误码）。每次命中会追加 [地区事件](#出口地区事件location-eventsjsonl)，外部守护可据此把当前出口标记为地区不合格。 |
 | `AGY_ARCHIVE_TOO_LARGE` | 下载的 zip 条目数或解压后大小超过上限 | 官方包远低于上限；出现此码说明下载源异常，先核对 `AGY_ACP_URL` 未被改指他处，再重新下载，不要放宽上限。 |
 | 额度 / Credits 不完整 | CLI 未登录、旧版本缺字段、HTTP 产品授权不足或网络失败 | 分别查看额度与 Credits 状态，检查 `agyCliPath`；ACP 登录不等于 CLI 登录。 |
 | 药丸完全消失 | 未选择本 provider，或 Client / remote 未装载 | 先确认选中 `antigravity-acp`、Host 与 Client 同版本；开发时核对 `$mount` 与依赖，避免让贡献型 remote 等待自身。 |
 | 运行目录积累 | 被强杀后残留 | 插件不再自动回收历史目录（不再做 pid 探测）；停止相关进程后人工删除。 |
 
-异常失败会撤销桥授权并回收受管进程；正常应答的 refusal / 空回复可保留自洽连接。取消后先等 agent 的正常停止应答（`cancelGraceMs`，默认 30 秒），确认了保留会话、超时或通信错误仍回收；期间新轮不能绕过排空屏障。无法确认回收完成时拒绝使用旧连接。provider 不声明可安全重试错误码，避免宿主整步重放导致重复认证、生成或工具调用。定位后由用户决定是否重试，不将错误掩盖为成功。
+异常失败会撤销桥授权并回收受管进程；正常应答的 refusal / 空回复可保留自洽连接。用户取消或看门狗超时后先等 agent 的正常停止应答（`cancelGraceMs`，默认 30 秒），确认了保留会话与桥授权并写 `cancelled` 映射，未确认或通信错误仍回收并删除中断映射；期间新轮不能绕过排空屏障。无法确认回收完成时拒绝使用旧连接。provider 不声明可安全重试错误码，避免宿主整步重放导致重复认证、生成或工具调用。定位后由用户决定是否重试，不将错误掩盖为成功。

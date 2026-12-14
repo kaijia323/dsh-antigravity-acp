@@ -42,7 +42,19 @@ describe('会话映射文件', () => {
     } }))
     expect(await readSessionMap(dir)).toEqual({ good: entry() })
   })
+  it('保留中断会话的 cancelled 标记（供恢复时跳过输出指纹），非布尔值不认', async () => {
+    const dir = await directory()
+    const cancelled: SessionMapEntry = { ...entry(3), cancelled: true }
+    expect(await writeSessionMap(dir, { chat: cancelled })).toBe(true)
+    expect(await readSessionMap(dir)).toEqual({ chat: cancelled })
+    const file = join(dir, 'sessions.json')
+    await writeFile(file, JSON.stringify({ format: 2, entries: {
+      ok: cancelled,
+      bogus: { ...entry(4), cancelled: 'yes' },
+    } }))
+    expect(await readSessionMap(dir)).toEqual({ ok: cancelled, bogus: entry(4) })
   })
+})
 
 describe('跨 Host 文件租约', () => {
   it('并发实例不读取/覆盖另一实例的映射，关闭外来实例不删除原租约', async () => {

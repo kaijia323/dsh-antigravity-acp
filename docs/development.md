@@ -67,6 +67,10 @@ npm pack
 
 0.3.2-fork.8（kaijia323，2026-11-24）变更记录：适配上游额度池调整——2026-11-24 隔离账号（Google AI Pro，`agy` 1.5.15）实测 HTTP `retrieveUserQuotaSummary` 与 CLI `/usage --output-format json` 均只返回 `Gemini Models` 与 `Claude and GPT models` 两组，`fetchAvailableModels` 交叉验证 `gemini-4-argon-{low,medium,high}` 的 `quotaInfo` 与其它 Gemini 模型逐字段一致（详见 claims #19）；离线回归覆盖默认两池与上游非空独立 Argon 组兼容两种形状；本轮检查结果与测试总数以 `npm run check` / `npm test` 实际输出为准。
 
+0.3.2-fork.12（kaijia323，2026-12-14）复检：`npm run check` 通过（typecheck + 38 个测试文件 / 472 项离线用例通过、19 项真机用例默认跳过 + build）。新增覆盖：`prompt-turn.test.ts` 活动超时（活动重置、`promptIdleTimeoutMs` / `promptTimeoutMs`、工具等待期间暂停与剩余预算、`0` 关闭、超时发 `session/cancel`）；`agent-link.test.ts` 的 `timeoutMs: 0`；`session-map.test.ts` 的 `cancelled` 字段；`interruption-reuse.test.ts` 用假 AgentLink + 真实 adapter/桥/映射验证用户取消后内存复用、静默超时后跨 adapter `session/resume` 且只发新增输入。真机复跑（隔离账号 HOME、`AGY_ACP_BIN=/home/kaijia/.local/bin/agy`）：`tests/integration-real-agent.test.ts -t "initialize 声明"`、`tests/real-tool-permission.test.ts`、新增 `tests/real-interrupt-reuse.test.ts` 均通过（工具等待 22s > idle 20s 仍完成；取消确认后下一轮复用同一会话并继续调用 `echo_probe`）；其余真机用例（restart-resume / worker-switch / 全量 integration）本轮未重跑。
+
+0.3.2-fork.13（kaijia323，2026-12-14）：仅按用户反馈把 `promptIdleTimeoutMs` 默认从 `300000` 改为 `0`（默认不自动超时）；复跑 `npm run check` 通过（类型检查 + 38 个离线测试文件 / 472 项通过 + 构建）。真机 `real-interrupt-reuse.test.ts` 仍显式传 `promptIdleTimeoutMs: 20_000` 验证看门狗能力，默认关闭不影响取消/中断恢复；本轮未重复消耗真机额度。
+
 | 验证项 | 状态与范围 |
 |---|---|
 | TypeScript | `npm run typecheck` 通过 |

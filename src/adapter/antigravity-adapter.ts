@@ -93,8 +93,17 @@ export interface AntigravityAcpAdapterOptions {
   recycleLink: (link: AgentLink) => Promise<void>
   /** 登记桥的关闭钩子（index.ts 把它挂到 ActiveAcpRuntime.bridgeTeardown）。 */
   registerBridgeTeardown: (teardown: () => Promise<void>) => void
-  /** session/prompt 等待上限（毫秒）。 */
+  /**
+   * session/prompt 总时长上限（毫秒）；0 表示不设总上限（默认）。
+   * 看门狗与活动超时在 PromptTurn 内实现，不再由 AgentLink 的传输层超时承担。
+   */
   promptTimeoutMs?: number
+  /**
+   * session/prompt 连续没有收到任何 ACP 活动（session/update / 权限 / 工具调用）
+   * 的等待上限（毫秒）；0 表示关闭（默认，不自动超时）。等待 DSH 执行工具结果
+   * 期间暂停计时。
+   */
+  promptIdleTimeoutMs?: number
   /**
    * session/new 与 session/resume 的请求上限（毫秒）。
    *
@@ -226,8 +235,9 @@ interface ReusedSession {
  * `stream()`。而本 adapter 的每一类失败都不可安全重放：
  * - 握手失败 / 链路断开 → 重放等于重新 spawn 一条官方进程；
  * - 认证超时（`AGY_AUTH_TIMEOUT`）→ 重放等于重新弹一次 Google 登录；
- * - `session/prompt` 超时（`AGY_REQUEST_TIMEOUT`）→ 官方 agent 可能已经产出内容或
- *   已发起工具调用，重放会新建会话并重放全部历史，造成重复内容与重复工具调用。
+ * - `session/prompt` 活动超时 / 总时长超时（`AGY_PROMPT_IDLE_TIMEOUT` /
+ *   `AGY_PROMPT_TIMEOUT`）→ 官方 agent 可能已经产出内容或已发起工具调用，
+ *   重放会新建会话并重放全部历史，造成重复内容与重复工具调用。
  *
  * 默认词表（`EMPTY_RESPONSE` / `RATE_LIMIT` / `SERVER` / `TIMEOUT` / `TRANSPORT`）
  * 本 adapter 一个都不会抛：宿主在 `providerRetryPolicy() ?? resolveRetryPolicy(undefined)`
@@ -258,9 +268,15 @@ export function fallbackContextWindow(model: string, configured: number): number
   if (/^claude/i.test(model)) return Math.min(configured, CLAUDE_CONTEXT_WINDOW)
   return configured
 }
-const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000
+/** 默认不设总时长上限：长回合由 PromptTurn 的静默超时（有活动就继续）保护。 */
+const DEFAULT_PROMPT_TIMEOUT_MS = 0
+/** 默认不自动判定静默超时；需要卡死保护时显式配置 promptIdleTimeoutMs。 */
+const DEFAULT_PROMPT_IDLE_TIMEOUT_MS = 0
 const DEFAULT_SESSION_TIMEOUT_MS = 120_000
 const DEFAULT_PARK_SETTLE_MS = 50
+/** 一次性请求（标题 / 压缩）各自的墙钟上限：挂住会占住 worker 并拖慢聊天。 */
+const TITLE_TIMEOUT_MS = 90_000
+const COMPACTION_TIMEOUT_MS = 600_000
 
 export class AntigravityAcpAdapter extends LlmAdapter {
   readonly #lifecycle: AcpLifecycle | undefined
@@ -274,6 +290,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   #unrecycledLink: AgentLink | undefined
   readonly #registerBridgeTeardown: AntigravityAcpAdapterOptions['registerBridgeTeardown']
   readonly #promptTimeoutMs: number
+  readonly #promptIdleTimeoutMs: number
   readonly #sessionTimeoutMs: number
   readonly #parkSettleMs: number
   readonly #cwd: string
@@ -394,7 +411,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#getLink = options.getLink
     this.#recycleLink = options.recycleLink
     this.#registerBridgeTeardown = options.registerBridgeTeardown
-    this.#promptTimeoutMs = options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS
+    this.#promptTimeoutMs = Math.max(0, options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS)
+    this.#promptIdleTimeoutMs = Math.max(0, options.promptIdleTimeoutMs ?? DEFAULT_PROMPT_IDLE_TIMEOUT_MS)
     this.#sessionTimeoutMs = Math.max(1_000, options.sessionTimeoutMs ?? DEFAULT_SESSION_TIMEOUT_MS)
     this.#parkSettleMs = options.parkSettleMs ?? DEFAULT_PARK_SETTLE_MS
     this.#cwd = options.cwd ?? process.cwd()
@@ -951,8 +969,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     // #applyModelSelection 应用当前模型与档位；system 与工具目录在会话创建时固定。
     if (options.messages.length <= entry.sentCount) return fail('没有新增消息')
     if (!prefixMatches(options.messages, entry.sentCount, entry.sentHash)) return fail('历史不是已发送前缀的追加')
-    if (!outputMatches(options.messages.slice(entry.sentCount), entry.outputHash)) return fail('上一轮输出已变化或来自其他会话')
-    if (options.messages.slice(entry.sentCount).some((message) => message.role === 'tool')) return fail('新增消息包含工具结果')
+    // 被取消/超时打断且 agent 已确认停止的会话：DSH 历史里可能有中断时的部分
+    // assistant 输出，不能按完整输出指纹拒绝；前缀与增量检查仍然执行。
+    if (entry.cancelled !== true && !outputMatches(options.messages.slice(entry.sentCount), entry.outputHash)) {
+      return fail('上一轮输出已变化或来自其他会话')
+    }
+    if (entry.cancelled !== true && options.messages.slice(entry.sentCount).some((message) => message.role === 'tool')) {
+      return fail('新增消息包含工具结果')
+    }
     if (incrementalMessages(options.messages, entry.sentCount).length === 0) return fail('没有可发送的增量')
     // 启动失败/取消时不能把 claim 留在本 worker 名下：条目内容本身没被否定
     // （只是这次没能起进程），下一个 worker 仍可以尝试接管它。
@@ -975,7 +999,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#suppressUpdates += 1
     let resumedResponse: Awaited<ReturnType<AgentLink['resumeSession']>>
     try {
-      const timeoutMs = Math.min(this.#promptTimeoutMs, this.#sessionTimeoutMs)
+      // 只受 sessionTimeoutMs 约束：promptTimeoutMs 是回合总时长上限，
+      // 默认 0（不设上限），不能拿它来缩短会话恢复请求。
+      const timeoutMs = this.#sessionTimeoutMs
       const request = {
         sessionId: entry.sessionId,
         cwd: this.#cwd,
@@ -1022,6 +1048,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       // 恢复后模型/档位已按当前路由应用，指纹同步到当前值，避免下一轮误判变化。
       route: this.#sessionRouteFingerprint(options),
       usesTools: tools.length > 0,
+      ...(entry.cancelled === true ? { cancelled: true } : {}),
     }
     this.#sessions.set(key, record)
     this.#log?.info(`antigravity-acp: 已恢复 ACP 会话 session=${entry.sessionId} 已发送消息=${entry.sentCount}`)
@@ -1084,7 +1111,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       return undefined
     }
     // 新增部分若含工具结果，只能走 MCP 回喂，不能当 prompt 文本重发。
-    if (options.messages.slice(record.sentCount).some((message) => message.role === 'tool')) {
+    // 被取消/超时打断的会话例外：DSH 会把中断时的工具结果补记进历史，而桥端
+    // 已经用错误结果结算了对应调用；这些旧结果不进入增量（见下方构造 prompt）。
+    if (record.cancelled !== true && options.messages.slice(record.sentCount).some((message) => message.role === 'tool')) {
       this.#dropSession(record, '新增消息包含工具结果')
       return undefined
     }
@@ -1111,18 +1140,28 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /** 在 finish 对外可见之前提交输入与实际交付输出，消费者可立即 return。 */
-  #advanceSession(record: ReusedSession, options: GenerateOptions, blocks: readonly ContentBlock[], settled: boolean): void {
+  #advanceSession(
+    record: ReusedSession,
+    options: GenerateOptions,
+    blocks: readonly ContentBlock[],
+    settled: boolean,
+    interrupted = false,
+  ): void {
     if (this.#sessions.get(record.key) !== record) return
     record.sentCount = options.messages.length
     record.sentHash = prefixHash(options.messages)
     record.outputHash = outputHash(blocks)
     // 取消标记只豁免一轮输出指纹校验：本轮已完整交付后，后续回合重新按指纹验证。
-    if (settled) record.cancelled = false
+    if (interrupted) record.cancelled = true
+    else if (settled) record.cancelled = false
     this.#sessions.delete(record.key)
     this.#sessions.set(record.key, record)
-    if (settled) this.#sessionStore?.set(record.key, this.#sessionOwner, {
+    // 被打断的会话也可能在取消确认后保留（进程仍在，或之后靠 session/resume 接回）；
+    // 把「已发送到哪」与 cancelled 标记落盘。若取消未获确认，回收回调会删除它。
+    if (interrupted || settled) this.#sessionStore?.set(record.key, this.#sessionOwner, {
       sessionId: record.sessionId, cwd: this.#cwd, sentCount: record.sentCount,
       sentHash: record.sentHash, outputHash: record.outputHash, route: record.route, updatedAt: Date.now(),
+      ...(interrupted ? { cancelled: true } : {}),
     })
     else this.#sessionStore?.delete(record.key, this.#sessionOwner)
   }
@@ -1290,21 +1329,23 @@ export class AntigravityAcpAdapter extends LlmAdapter {
    * 取消后的宽限：等 agent 应答 `cancelled` 再决定是否回收进程。
    *
    * 官方 `session/cancel` 是通知，不代表执行已停止；直接保留进程可能让它继续
-   * 跑旧会话。因此默认仍立即回收；开启 keepProcessAfterCancel 后：
-   * - 宽限内收到 prompt 应答（取消生效）→ 只丢弃会话，保留进程；
-   * - 超时未应答 → 按原策略回收；
+   * 跑旧会话。因此：
+   * - 宽限内收到 prompt 应答（取消生效）→ 保留进程与会话，写回带 cancelled 的映射；
+   * - 超时未应答 → 删除中断映射并回收进程，下一轮走有界重放；
    * - cancelGraceMs = 0 → 不等待，立即回收。
    */
   #scheduleCancelGrace(link: AgentLink, turn: PromptTurn): void {
     this.#clearCancelGrace()
     // prompt 已经应答（例如 cancelled）：agent 已停，直接保留，不设宽限。
     if (turn.promptSettled) {
+      this.#persistInterruptedSession(turn)
       this.#log?.info('antigravity-acp: 取消已被 agent 应答，保留 ACP 进程与会话')
       this.#maybeIdle()
       this.#wakeAccessWaiters()
       return
     }
     if (this.#cancelGraceMs <= 0) {
+      this.#discardInterruptedMapping(turn)
       this.#scheduleRecycle(link)
       return
     }
@@ -1312,6 +1353,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const pending = new Promise<void>(done => { resolve = done })
     const timer = setTimeout(() => {
       this.#log?.warn(`antigravity-acp: 取消后 ${this.#cancelGraceMs}ms 内未收到 agent 确认，回收进程`)
+      // 未确认停止的会话不能留作可恢复状态：下一轮应走有界重放兜底。
+      this.#discardInterruptedMapping(turn)
       this.#scheduleRecycle(link)
     }, this.#cancelGraceMs)
     timer.unref?.()
@@ -1324,6 +1367,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const grace = this.#cancelGrace
     if (!grace || grace.turn !== turn) return
     this.#clearCancelGrace()
+    this.#persistInterruptedSession(turn)
     this.#log?.info('antigravity-acp: agent 已确认停止，保留 ACP 进程')
     this.#maybeIdle()
     this.#wakeAccessWaiters()
@@ -1335,6 +1379,33 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     clearTimeout(grace.timer)
     this.#cancelGrace = undefined
     grace.resolve()
+  }
+
+  /**
+   * 删除因中断（取消/超时）提前写入的恢复映射。只有 agent 确认停止时才保留它；
+   * 进程回收后不能把未确认的会话当作可 resume 的状态。
+   */
+  #discardInterruptedMapping(turn: PromptTurn): void {
+    for (const record of this.#sessions.values()) {
+      if (record.sessionId !== turn.sessionId) continue
+      this.#sessionStore?.delete(record.key, this.#sessionOwner)
+    }
+  }
+
+  /**
+   * 取消/超时被 agent 确认后，把当前游标以 cancelled 标记写回磁盘映射：
+   * 后续即使进程空闲回收、换 worker 或宿主重启，也能用 session/resume 接回
+   * 同一会话并只发送新增用户输入，不必丢弃历史后重放。
+   */
+  #persistInterruptedSession(turn: PromptTurn): void {
+    for (const record of this.#sessions.values()) {
+      if (record.sessionId !== turn.sessionId) continue
+      this.#sessionStore?.set(record.key, this.#sessionOwner, {
+        sessionId: record.sessionId, cwd: this.#cwd, sentCount: record.sentCount,
+        sentHash: record.sentHash, outputHash: record.outputHash ?? outputHash([]),
+        route: record.route, updatedAt: Date.now(), cancelled: true,
+      })
+    }
   }
 
   /** 先允许当前拒绝响应出站，再回收；同一连接的接管/取消不得重复覆盖屏障。 */
@@ -1594,10 +1665,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
     }
 
+    const timeouts = purposeTimeouts(options.purpose, this.#promptTimeoutMs, this.#promptIdleTimeoutMs)
     const turn = new PromptTurn(sessionId, {
       link,
       bridge: this.#bridge,
-      promptTimeoutMs: purposeTimeoutMs(options.purpose, this.#promptTimeoutMs),
+      promptTimeoutMs: timeouts.promptTimeoutMs,
+      promptIdleTimeoutMs: timeouts.promptIdleTimeoutMs,
       parkSettleMs: this.#parkSettleMs,
       // 标题生成与压缩这类一次性请求的调用方只消费 chunk，不会回喂工具结果。
       oneShot: options.purpose !== undefined,
@@ -1606,7 +1679,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           // 只要 prompt 有应答（不论 stopReason），agent 就已经结束本轮；白名单
           // 只会把未验证的 stopReason 当成“没应答”而多回收一次进程。
           if (response) this.#confirmCancelGrace(settledTurn)
-          else this.#scheduleRecycle(link)
+          else {
+            // 没等到确认就结束了：会话状态未被证明自洽，删除为中断写入的恢复映射。
+            this.#discardInterruptedMapping(settledTurn)
+            this.#scheduleRecycle(link)
+          }
         }
       },
       onTerminate: (reason, info) => {
@@ -1618,16 +1695,23 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
         this.#lifecycle?.failed(reason)
         this.#releaseTurnSubscription(turn)
-        // 用户取消不是「回合异常」：它是想改提示词再发。会话、映射与进程都保留，
-        // 下一轮优先按增量续上；只有非取消的异常终止才丢弃会话。
+        // 用户取消与看门狗超时都不是「连接已坏」：发过 session/cancel 后等 agent
+        // 确认停止。确认期间会话、桥授权与恢复映射都保留，下一轮按增量续上；
+        // 未确认才回收进程并丢弃中断映射（随后走有界重放兜底）。
         const cancelled = info?.aborted === true && turn.promptStarted
-        if (cancelled) {
-          const own = [...this.#sessions.values()].find((item) => item.sessionId === turn.sessionId)
-          if (own) own.cancelled = true
-        }
+        const timedOut = info?.timedOut === true && turn.promptStarted
+        const interrupted = cancelled || timedOut
+        const own = [...this.#sessions.values()].find((item) => item.sessionId === turn.sessionId)
+        if (interrupted && own) own.cancelled = true
         if (info?.clean !== true) {
-          this.#bridge.invalidateRound(reason)
-          if (!cancelled) this.#dropSessionsForLink(link, '回合异常终止')
+          if (interrupted) {
+            // 保留当前桥授权代次与工具目录：只把未回喂的 park 以错误结算，
+            // 让 agent 有机会停下，同时让下一轮仍能复用同一个带工具的会话。
+            this.#bridge.resetPending(reason)
+          } else {
+            this.#bridge.invalidateRound(reason)
+            this.#dropSessionsForLink(link, '回合异常终止')
+          }
         }
         if (info?.clean === true) {
           // prompt 已正常应答的干净失败（refusal / 空回复等）：agent 状态自洽，
@@ -1637,8 +1721,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           this.#wakeAccessWaiters()
           return
         }
-        // 用户取消：等 agent 确认停止后保留进程与会话（中断不是销毁）。
-        if (cancelled) {
+        // 用户取消 / 看门狗超时：等 agent 确认停止后保留进程与会话（中断不是销毁）。
+        if (interrupted && own) {
           this.#scheduleCancelGrace(link, turn)
           this.#wakeAccessWaiters()
           return
@@ -1672,6 +1756,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#log?.info(
       `antigravity-acp: 回合开始 model=${options.model} purpose=${options.purpose ?? 'chat'} session=${sessionId} tools=${tools.length}` +
         `${options.reasoningEffort === undefined ? '' : ` effort=${String(options.reasoningEffort)}`}` +
+        ` timeout=${timeouts.promptTimeoutMs > 0 ? `${timeouts.promptTimeoutMs}ms` : 'off'}` +
+        ` idleTimeout=${timeouts.promptIdleTimeoutMs > 0 ? `${timeouts.promptIdleTimeoutMs}ms` : 'off'}` +
         `${reused ? ' reused=true' : ''}`,
     )
     // 复用会话只发增量；否则全量重建（含 system、工具策略与历史强调块）。
@@ -1680,8 +1766,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       // system 已经通过 session/new 的 meta 交给 agent 时，prompt 里不再重复包装。
       const systemBlock = this.#systemViaMeta.has(sessionId) ? undefined : options.system
       const promptMessages = replay ? boundedHistory(options.messages, this.#replayMaxChars) : options.messages
+      // 被中断会话的续聊：跳过上一步被 DSH 补记的旧 tool 结果与 assistant 片段，
+      // 只把真正的新输入发给 agent（工具结果已由桥端错误结算，不能重复投递）。
+      const delta = reused ? incrementalMessages(options.messages, reused.sentCount) : []
+      const sessionDelta = reused?.cancelled === true ? delta.filter((message) => message.role !== 'tool') : delta
       content = reused
-        ? await buildPromptDeltaWithImages(incrementalMessages(options.messages, reused.sentCount), this.#imageOptions(options.signal))
+        ? await buildPromptDeltaWithImages(sessionDelta, this.#imageOptions(options.signal))
         : await buildPromptWithImages(systemBlock, promptMessages, tools, this.#imageOptions(options.signal))
     } catch (error) {
       // prompt 还没发出去就失败（图片不可用 / 被取消 / 内容不支持）：刚建立的
@@ -1726,7 +1816,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         if (chunk.type === 'block-end') emitted.push(structuredClone(chunk.block))
         if (chunk.type === 'finish') {
           finish = chunk.reason.kind
-          if (record) this.#advanceSession(record, options, emitted, turn.promptSettled)
+          const interrupted = isInterruptedFinish(chunk.reason)
+          if (record) this.#advanceSession(record, options, emitted, turn.promptSettled, interrupted)
         }
         if (chunks === 0) this.#log?.info(`antigravity-acp: 回合首块到达（type=${chunk.type}）`)
         if (chunk.type !== 'finish') this.#lifecycle?.firstOutput(chunk.type === 'block-end' && chunk.block.type === 'tool-call')
@@ -1804,7 +1895,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         if (chunk.type === 'finish') {
           const key = reusableSessionKey(options)
           const record = key === undefined ? undefined : this.#sessions.get(key)
-          if (record?.sessionId === turn.sessionId) this.#advanceSession(record, options, emitted, turn.promptSettled)
+          if (record?.sessionId === turn.sessionId) {
+            const interrupted = isInterruptedFinish(chunk.reason)
+            this.#advanceSession(record, options, emitted, turn.promptSettled, interrupted)
+          }
         }
         if (chunk.type !== 'finish') this.#lifecycle?.firstOutput(chunk.type === 'block-end' && chunk.block.type === 'tool-call')
         else this.#lifecycle?.finish(chunk.reason.kind)
@@ -1813,7 +1907,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     } finally {
       // 续轮带来的 assistant/tool 消息已经在 ACP 会话里体现过：成功时推进游标，
       // 让下一次用户轮只发送真正的新消息；回合被终止则作废该会话。
-      if (turn.terminated) this.#dropSessionsForTurn(turn.sessionId, '续轮目标回合已终止')
+      // 被取消/超时打断且保留的会话除外：它带着 cancelled 标记等待下一轮增量续上。
+      if (turn.terminated) {
+        const record = [...this.#sessions.values()].find((item) => item.sessionId === turn.sessionId)
+        if (record?.cancelled !== true) this.#dropSessionsForTurn(turn.sessionId, '续轮目标回合已终止')
+      }
       this.#releaseTurnSubscriptionIfClosed(turn)
     }
   }
@@ -2164,13 +2262,32 @@ async function* drainTurn(turn: PromptTurn): AsyncGenerator<StreamChunk> {
 }
 
 /**
- * 按用途收紧等待上限：标题生成与压缩都是一次性请求，挂住会占住 worker 并拖慢
- * 聊天；给它们各自更短的上限，而不是沿用聊天的 30 分钟。
+ * 按用途决定 PromptTurn 的两个看门狗参数：
+ * - `promptTimeoutMs`：回合总时长上限，0 = 不设；
+ * - `promptIdleTimeoutMs`：连续无 ACP 活动的上限，0 = 关闭（等待工具结果不计时）。
+ *
+ * 标题与压缩是一次性请求，挂住会占住 worker 并拖慢聊天，因此保留各自较短的
+ * 墙钟上限；用户若显式配置了更小的总上限，则取更小值。活动超时沿用聊天配置，
+ * 但不超过该请求自己的墙钟上限。
  */
-function purposeTimeoutMs(purpose: string | undefined, fallback: number): number {
-  if (purpose === 'session-title') return Math.min(fallback, 90_000)
-  if (purpose === 'compaction') return Math.min(fallback, 600_000)
-  return fallback
+function purposeTimeouts(
+  purpose: string | undefined,
+  absoluteFallback: number,
+  idleFallback: number,
+): { promptTimeoutMs: number; promptIdleTimeoutMs: number } {
+  if (purpose === 'session-title') {
+    return {
+      promptTimeoutMs: absoluteFallback > 0 ? Math.min(absoluteFallback, TITLE_TIMEOUT_MS) : TITLE_TIMEOUT_MS,
+      promptIdleTimeoutMs: idleFallback > 0 ? Math.min(idleFallback, TITLE_TIMEOUT_MS) : 0,
+    }
+  }
+  if (purpose === 'compaction') {
+    return {
+      promptTimeoutMs: absoluteFallback > 0 ? Math.min(absoluteFallback, COMPACTION_TIMEOUT_MS) : COMPACTION_TIMEOUT_MS,
+      promptIdleTimeoutMs: idleFallback > 0 ? Math.min(idleFallback, COMPACTION_TIMEOUT_MS) : 0,
+    }
+  }
+  return { promptTimeoutMs: absoluteFallback, promptIdleTimeoutMs: idleFallback }
 }
 
 /**
@@ -2300,4 +2417,17 @@ function matchesParkedCalls(turn: PromptTurn, tail: readonly RequestMessage[], b
   if (parked.length !== tail.length) return false
   const remaining = new Set(parked.map((call) => call.callId))
   return tail.every((message) => message.role === 'tool' && remaining.delete(message.toolCallId))
+}
+
+/**
+ * 本回合是否属于「被中断」：用户取消或活动/总时长看门狗超时。
+ * 这类回合的 finish 不能按正常完成处理——保留会话时靠 cancelled 标记跳过
+ * 输出指纹，恢复映射也带同一标记；其余失败仍按异常终止处理。
+ */
+function isInterruptedFinish(reason: Extract<StreamChunk, { type: 'finish' }>['reason']): boolean {
+  if (reason.kind === 'aborted') return true
+  if (reason.kind !== 'error') return false
+  return reason.failure.code === AGY_TURN_ERROR.ABORTED
+    || reason.failure.code === AGY_TURN_ERROR.PROMPT_IDLE_TIMEOUT
+    || reason.failure.code === AGY_TURN_ERROR.PROMPT_TIMEOUT
 }

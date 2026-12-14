@@ -135,6 +135,11 @@ export interface AgentLinkOptions {
 }
 
 export interface AgentLinkRequestOptions {
+  /**
+   * 本次请求的等待上限（毫秒）。省略时使用链接的 requestTimeoutMs；
+   * `<= 0` 表示不设传输层超时，由调用方通过 `signal` 或自己的看门狗结束请求。
+   * 长时间运行的 `session/prompt` 用 0 把生命周期交给 PromptTurn 的活动超时。
+   */
   timeoutMs?: number
   signal?: AbortSignal
 }
@@ -142,7 +147,7 @@ export interface AgentLinkRequestOptions {
 interface PendingEntry {
   resolve: (value: unknown) => void
   reject: (error: unknown) => void
-  timer: ReturnType<typeof setTimeout>
+  timer: ReturnType<typeof setTimeout> | undefined
   method: string
 }
 
@@ -414,12 +419,15 @@ export class AgentLink {
     const id: JsonRpcId = this.#nextId++
     const timeoutMs = options.timeoutMs ?? this.#requestTimeoutMs
     const pending = new Promise<Response>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.#pending.delete(id)
-        // 协作式取消：JSON-RPC 标准的 $/cancel_request 通知（尽力而为）。
-        void this.#write({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: id } }).catch(() => undefined)
-        reject(new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `ACP 请求超时（${timeoutMs}ms）: ${method}`))
-      }, timeoutMs)
+      // <= 0 表示关闭传输层 deadline：长回合由上层看门狗按活动/总时长决定何时结束。
+      const timer = timeoutMs > 0
+        ? setTimeout(() => {
+            this.#pending.delete(id)
+            // 协作式取消：JSON-RPC 标准的 $/cancel_request 通知（尽力而为）。
+            void this.#write({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: id } }).catch(() => undefined)
+            reject(new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `ACP 请求超时（${timeoutMs}ms）: ${method}`))
+          }, timeoutMs)
+        : undefined
       this.#pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer, method })
     })
     // 写失败路径不会 await 这个 promise：先挂一个 no-op 处理器，保证任何时序下

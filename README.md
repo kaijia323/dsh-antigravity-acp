@@ -18,6 +18,7 @@
 - **模型选择器直连**：Gemini 4 Argon / Hydrogen、Claude Opus 5.5、Sonnet 5.5 等家族一行；思考强度由 agent 声明，在 DSH 的思考强度菜单里选后写入官方 `thought_level`
 - **多账号**：设置页里直接浏览器登录多个 Antigravity 账号，各自隔离 HOME；一键切换当前账号，额度按账号查看
 - **额度可见**：账号卡片挂载即自动读取该账号额度，按额度池显示窗口、剩余百分比与重置时间；默认 Gemini 与 Claude / GPT 两个池，Gemini 4 Argon 与 Gemini 共用额度池
+- **长任务不被墙钟掐断**：默认不设任何自动时长上限（静默/总时长看门狗都默认关闭，需要时可显式开启，如 5 分钟无 ACP 活动才判卡住），不再用 30 分钟总时长上限掐断仍在推进的回合；取消或超时被 agent 确认停止后保留原会话，下一轮接着增量对话
 
 ## 安装
 
@@ -41,12 +42,13 @@ dsh plugin --profile <profile> add dsh-bundle-antigravity-acp
 
 ## 本分支的改动
 
-只修了两处上游行为问题，其余与上游一致：
+完整记录见 [CHANGELOG](docs/changelog.md)。近期影响较大的修复：
 
 | 问题 | 处理 |
 |---|---|
 | 官方 1.5.x 给 Hydrogen 加了 `-xhigh` 档，上游正则不认，被折叠成独立家族 | 识别 `xhigh` 用于折叠旧目录；档位改由 agent 的 `thought_level` 选项声明后，`xhigh` 按 agent 的真实选项进入菜单 |
 | 上下文占用锚点缺失，投影只增不减，一直显示 100% | 用 `usage_update.used` 作为回合用量样本兜底 |
+| 30 分钟墙钟超时会掐断仍在推进的长回合，之后续聊只能丢历史重放 | 默认不设任何自动时长上限；可选静默/总时长看门狗需显式开启；取消/超时确认后保留会话与 `cancelled` 映射，下一轮增量续上 |
 
 详见 [CHANGELOG](docs/changelog.md)。
 

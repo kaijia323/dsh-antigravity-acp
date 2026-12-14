@@ -28,6 +28,12 @@ export interface SessionMapEntry {
   outputHash: string
   /** 路由指纹：模型、思考强度、系统提示与工具目录。仅用于诊断；恢复时不再强制一致。 */
   route: string
+  /**
+   * 上一轮 prompt 在途时被用户取消或看门狗超时打断，且 agent 已确认停止。
+   * DSH 历史可能包含中断时的部分 assistant 输出（或被审计为未落定），恢复时
+   * 跳过 outputHash 校验，只要求前缀仍是已发送历史的追加；下一次正常完成会清掉该标记。
+   */
+  cancelled?: boolean
   /** 最近一次成功发送的时间（毫秒）。 */
   updatedAt: number
 }
@@ -75,6 +81,7 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         sentHash: row.sentHash,
         outputHash: row.outputHash,
         route: row.route,
+        ...(row.cancelled === true ? { cancelled: true } : {}),
         updatedAt: typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
       }
     }
