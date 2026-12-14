@@ -38,7 +38,7 @@ npm 包名为 `dsh-bundle-antigravity-acp`，provider ID 为 `antigravity-acp`�
 | undici | `8.11.2` | 本包直接依赖，HTTP / SOCKS 代理；SOCKS5 可能输出实验性 API 警告 |
 | React / test renderer | `18.3.1` | Client 使用宿主 React；renderer 是测试开发依赖，不是生产私带的 UI 运行时 |
 
-三个 `dsh-*` peer 当前均声明 `>=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-0 <0.3.0-0`，Cordis peer 为 `~4.0.4 || 4.0.5-alpha.1 || 4.0.5-alpha.2`。宽范围只表达安装条件，不能推导全部版本通过运行验证。CLI、Desktop 壳与实际 Core 的版本应分别核对。
+三个 `dsh-*` peer 当前均声明 `>=0.2.0-rc.1 <0.4.0-0`，Cordis peer 为 `>=4.0.4 <5`，另有 `engines.dsh` 为 `>=0.2.2-alpha.3 <0.4.0-0`（存在时由它单独决定 DSH 版本门禁）。宽范围只表达安装条件，不能推导全部版本通过运行验证。CLI、Desktop 壳与实际 Core 的版本应分别核对。
 
 ## 构建与本地打包
 
@@ -69,7 +69,7 @@ npm pack
 
 0.3.2-fork.12（kaijia323，2026-12-14）复检：`npm run check` 通过（typecheck + 38 个测试文件 / 472 项离线用例通过、19 项真机用例默认跳过 + build）。新增覆盖：`prompt-turn.test.ts` 活动超时（活动重置、`promptIdleTimeoutMs` / `promptTimeoutMs`、工具等待期间暂停与剩余预算、`0` 关闭、超时发 `session/cancel`）；`agent-link.test.ts` 的 `timeoutMs: 0`；`session-map.test.ts` 的 `cancelled` 字段；`interruption-reuse.test.ts` 用假 AgentLink + 真实 adapter/桥/映射验证用户取消后内存复用、静默超时后跨 adapter `session/resume` 且只发新增输入。真机复跑（隔离账号 HOME、`AGY_ACP_BIN=/home/kaijia/.local/bin/agy`）：`tests/integration-real-agent.test.ts -t "initialize 声明"`、`tests/real-tool-permission.test.ts`、新增 `tests/real-interrupt-reuse.test.ts` 均通过（工具等待 22s > idle 20s 仍完成；取消确认后下一轮复用同一会话并继续调用 `echo_probe`）；其余真机用例（restart-resume / worker-switch / 全量 integration）本轮未重跑。
 
-0.3.2-fork.13（kaijia323，2026-12-14）：仅按用户反馈把 `promptIdleTimeoutMs` 默认从 `300000` 改为 `0`（默认不自动超时）；复跑 `npm run check` 通过（类型检查 + 38 个离线测试文件 / 472 项通过 + 构建）。真机 `real-interrupt-reuse.test.ts` 仍显式传 `promptIdleTimeoutMs: 20_000` 验证看门狗能力，默认关闭不影响取消/中断恢复；本轮未重复消耗真机额度。
+0.3.2-fork.13（kaijia323，2026-12-14）：仅按用户反馈把 `promptIdleTimeoutMs` 默认从 `300000` 改为 `0`（默认不自动超时）；合并 `origin/main` 的 DSH 0.3.x 兼容支线（保留宽 peer 范围与 `engines.dsh`）后复跑 `npm run check` 通过（类型检查 + 38 个离线测试文件 / 473 项通过 + 构建）。真机 `real-interrupt-reuse.test.ts` 仍显式传 `promptIdleTimeoutMs: 20_000` 验证看门狗能力，默认关闭不影响取消/中断恢复；本轮未重复消耗真机额度。
 
 | 验证项 | 状态与范围 |
 |---|---|
