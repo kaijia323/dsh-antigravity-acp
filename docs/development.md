@@ -28,14 +28,14 @@ npm 包名为 `dsh-bundle-antigravity-acp`，provider ID 为 `antigravity-acp`�
 
 | 依赖 / 协议 | 当前基准 | 核验边界 |
 |---|---|---|
-| DSH `dsh-llm` / `dsh-subprocess` / `dsh-typert-protocol` | 开发依赖 `0.2.1-alpha.4` | 本地类型、调用链与测试；不是全部 peer 范围实机认证 |
-| 可选 `dsh-attachment` | 开发依赖 `0.2.1-alpha.4` | Host 服务在场时读取图片，缺少时文本降级 |
-| Cordis | 开发依赖 `4.0.5-alpha.2` | 生命周期与注入契约 |
+| DSH `dsh-llm` / `dsh-subprocess` / `dsh-typert-protocol` | 开发依赖 `0.3.0-alpha.1` | 本地类型、调用链与测试；不是全部 peer 范围实机认证 |
+| 可选 `dsh-attachment` | 开发依赖 `0.3.0-alpha.1` | Host 服务在场时读取图片，缺少时文本降级 |
+| Cordis | 开发依赖 `4.2.0-alpha.4` | 生命周期与注入契约 |
 | ACP SDK / wire protocol | SDK `1.4.0` / wire **v1** | 两者不是同一版本；v2 / RFD 草案不能替代 v1 |
 | 默认官方 ACP server | `1.4.0` | 与 SDK 分别设置；厂商 `_meta.antigravity` 扩展不自动适用于任意上游版本 |
 | MCP SDK | `1.32.1` | loopback 工具桥与结果内容 |
 | `@cortexkit/antigravity-auth-core` | `3.0.14`（生产依赖） | OAuth 常量、agy 线头与额度 HTTP 请求所需的公共定义 |
-| undici | `8.11.2` | 本包直接依赖，HTTP / SOCKS 代理；SOCKS5 可能输出实验性 API 警告 |
+| undici | `8.12.2` | 本包直接依赖，HTTP / SOCKS 代理；SOCKS5 可能输出实验性 API 警告 |
 | React / test renderer | `18.3.1` | Client 使用宿主 React；renderer 是测试开发依赖，不是生产私带的 UI 运行时 |
 
 三个 `dsh-*` peer 当前均声明 `>=0.2.0-rc.1 <0.4.0-0`，Cordis peer 为 `>=4.0.4 <5`，另有 `engines.dsh` 为 `>=0.2.2-alpha.3 <0.4.0-0`（存在时由它单独决定 DSH 版本门禁）。宽范围只表达安装条件，不能推导全部版本通过运行验证。CLI、Desktop 壳与实际 Core 的版本应分别核对。
